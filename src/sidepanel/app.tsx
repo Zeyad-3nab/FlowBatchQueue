@@ -146,10 +146,15 @@ interface Draft {
   videoMode: 'text' | 'start' | 'start_end' | 'reference'; duration: number;
   /** A Google Flow model id (assisted mode) or 'demo' (offline drawing). */
   generator: string;
+  /** Google Flow: words added before / after every prompt (e.g. a shared style). */
+  stylePrefix: string; styleSuffix: string;
+  /** Google Flow: 'original' = never save the WebP preview instead of the original file. */
+  quality: 'best' | 'original';
 }
 
 const DRAFT_DEFAULTS: Draft = {
   text: '', kind: 'image', aspect: '1:1', variants: 1, speed: 'balanced', naming: 'seq', videoMode: 'text', duration: 8, generator: FLOW_MODELS[0]?.id ?? 'demo',
+  stylePrefix: '', styleSuffix: '', quality: 'best',
 };
 
 /** Effective generation choices: videos only exist on the demo generator. */
@@ -166,6 +171,13 @@ function configOf(d: Draft): ConfigOverrides {
     model: e.flow ? d.generator : e.kind === 'video' ? 'demo-video' : 'demo-image',
     download: { namingTemplate: d.naming },
     ...(e.kind === 'video' ? { video: { mode: d.videoMode, durationSec: d.duration } } : {}),
+    ...(e.flow ? {
+      adapterOptions: {
+        ...(d.stylePrefix.trim() ? { stylePrefix: d.stylePrefix.trim() } : {}),
+        ...(d.styleSuffix.trim() ? { styleSuffix: d.styleSuffix.trim() } : {}),
+        ...(d.quality === 'original' ? { originalOnly: true } : {}),
+      },
+    } : {}),
   };
 }
 
@@ -340,6 +352,7 @@ function JobRow({ j, b, tasks, thumb, onPreview }: { j: Job; b: Batch; tasks: Do
         <p class="qtext" title={prompt?.plainText}>{prompt?.producesDisplay && <span class="qtag">#{prompt.producesDisplay}</span>}{prompt?.plainText}</p>
         {j.status === 'running' && (j.progress?.label || j.progress?.pct !== undefined) && <p class="cue small">{j.progress.label ?? `${j.progress.pct}%`}</p>}
         {j.status === 'blocked_dependency' && <p class="muted small">{t('job.blockedBy')}</p>}
+        {j.result?.outputs.some(o => o.displayName === 'preview') && <p class="err-text small" title={t('job.previewOnlyHelp')}>{t('job.previewOnly')}</p>}
         {j.status === 'indeterminate' && <p class="muted small">{t('job.uncertainHelp')}</p>}
         {j.lastError && ['failed', 'indeterminate', 'pending'].includes(j.status) && <p class="err-text small">{j.lastError.message}{j.attempts > 0 ? ` (${t('job.attempt', { n: j.attempts })})` : ''}</p>}
         {tasks.some(x => x.status !== 'completed') && (
@@ -587,6 +600,16 @@ export function App() {
             </>
           )}
           <Chips label={t('compose.naming')} value={d.naming} options={(['seq', 'seq-slug', 'name-first'] as const).map(n => [n, t(`compose.naming.${n}`)])} disabled={running} onChange={v => set('naming', v)} />
+          {e.flow && (
+            <>
+              <Chips label={t('compose.quality')} value={d.quality} options={(['best', 'original'] as const).map(q => [q, t(`compose.quality.${q}`)])} disabled={running} onChange={v => set('quality', v)} />
+              <label class="field"><span class="field-label">{t('compose.stylePrefix')}</span>
+                <input type="text" value={d.stylePrefix} placeholder={t('compose.stylePrefix.ph')} disabled={running} onInput={ev => set('stylePrefix', (ev.currentTarget as HTMLInputElement).value)} /></label>
+              <label class="field"><span class="field-label">{t('compose.styleSuffix')}</span>
+                <input type="text" value={d.styleSuffix} placeholder={t('compose.styleSuffix.ph')} disabled={running} onInput={ev => set('styleSuffix', (ev.currentTarget as HTMLInputElement).value)} /></label>
+              <p class="hint">{t('compose.styleHint')}</p>
+            </>
+          )}
         </Card>
 
         <Card title={t('compose.speed')}>

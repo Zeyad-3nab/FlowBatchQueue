@@ -37,7 +37,8 @@ export type CsRequest =
   | { op: 'status'; prompt: string; before: string[]; preparedAt: number }
   | { op: 'clear'; prompt: string }
   | { op: 'download'; mediaId: string }
-  | { op: 'fetchBlob'; url: string }
+  /** `mediaId`: verify that the downloaded file is the same picture as that result's preview. */
+  | { op: 'fetchBlob'; url: string; mediaId?: string }
   | { op: 'preview'; mediaId: string };
 
 export type PageErrorCode = 'NO_SESSION' | 'BUSY' | 'UI_CHANGED' | 'NOT_FOUND' | 'REFUSED';
@@ -48,9 +49,20 @@ export type StatusReply =
   | { state: 'waiting_user' }
   | { state: 'generating'; since?: number }
   | { state: 'done'; mediaIds: string[] }
-  | { state: 'failed'; message: string }
+  | { state: 'failed'; message: string; kind?: FailureKind }
   | { state: 'lost' };
 export interface BytesReply { base64: string; mime: string }
+
+/** Why Flow refused a generation, from the text it shows (the row's error tile or a toast). */
+export type FailureKind = 'policy' | 'quota' | 'rate' | 'other';
+
+export function classifyFailure(message: string): FailureKind {
+  const m = message.toLowerCase();
+  if (/polic|safety|violat|not allowed|inappropriate|sensitive|prohibited|guideline|can.?t (create|generate) (images? of|that)/.test(m)) return 'policy';
+  if (/credit|quota|out of generations|limit (reached|exceeded)|reached (your|the) (daily |monthly )?limit|upgrade (your )?plan|no (more )?generations left/.test(m)) return 'quota';
+  if (/too many|rate.?limit|slow down|try again (later|in)|temporarily|high demand/.test(m)) return 'rate';
+  return 'other';
+}
 
 export type CsReply<T = unknown> = { ok: true; data: T } | { ok: false; code: PageErrorCode; message: string };
 
@@ -59,7 +71,11 @@ export interface FlowEnvelope { type: typeof FLOW_MESSAGE; req: CsRequest }
 // ───────────── job reference (stateless: everything poll needs is in it) ─────────────
 
 /** `model` is Flow's visible model label; `aspect` its aspect toggle (both needed to prepare the prompt again). */
-export interface FlowRef { v: 1; project: string; prompt: string; model: string; aspect: string; at: number; before: string[] }
+export interface FlowRef {
+  v: 1; project: string; prompt: string; model: string; aspect: string; at: number; before: string[];
+  /** 1 = save the original file only, never the preview. */
+  o?: 1;
+}
 
 /** Media ids are UUIDs; the first 8 characters are enough to tell results apart and keep the reference small. */
 export const mediaKey = (id: string): string => id.slice(0, 8);
@@ -91,12 +107,28 @@ export function decodeRef(ref: string): FlowRef | undefined {
   } catch { return undefined; }
 }
 
-export const encodeMediaRef = (project: string, mediaId: string): string => `${MEDIA_PREFIX}${project}:${mediaId}`;
-export function decodeMediaRef(ref: string): { project: string; mediaId: string } | undefined {
+/** `originalOnly` (suffix `:o`): re-acquiring this output must never fall back to the preview. */
+export const encodeMediaRef = (project: string, mediaId: string, originalOnly = false): string =>
+  `${MEDIA_PREFIX}${project}:${mediaId}${originalOnly ? ':o' : ''}`;
+export function decodeMediaRef(ref: string): { project: string; mediaId: string; originalOnly: boolean } | undefined {
   if (!ref.startsWith(MEDIA_PREFIX)) return undefined;
-  const [project, mediaId] = ref.slice(MEDIA_PREFIX.length).split(':');
-  return project && mediaId ? { project, mediaId } : undefined;
+  const [project, mediaId, flag] = ref.slice(MEDIA_PREFIX.length).split(':');
+  return project && mediaId ? { project, mediaId, originalOnly: flag === 'o' } : undefined;
 }
+
+/** Perceptual hashes (64-bit dHash, 16 hex chars): number of differing bits. */
+export function hashDistance(a: string, b: string): number {
+  if (a.length !== b.length) return 64;
+  let n = 0;
+  for (let i = 0; i < a.length; i++) {
+    let x = parseInt(a[i] as string, 16) ^ parseInt(b[i] as string, 16);
+    while (x) { n += x & 1; x >>= 1; }
+  }
+  return n;
+}
+
+/** The original JPEG and Flow's WebP preview of the same picture differ by a few bits; unrelated images by ~32. */
+export const SAME_IMAGE_MAX_DISTANCE = 12;
 
 export function projectOfUrl(url: string | undefined): string | undefined {
   const m = /^https:\/\/flow\.google\.com\/project\/([0-9a-f-]{8,})/i.exec(url ?? '');

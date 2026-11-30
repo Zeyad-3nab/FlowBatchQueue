@@ -363,6 +363,14 @@ function onPollFailure(d: Draft, j: Job, err: FlowError): void {
     d.update(j.id, x => { delete x.lease; x.remoteCancel = rc; x.nextPollAt = d.now; });
     return;
   }
+  // The remote PROVED it refused the work (e.g. Flow showed "out of credits" / "too many requests" for our generation; nothing was
+  // produced): end this submission and handle it exactly like the same rejection at submit time (quota ⇒ requeue + pause,
+  // rate limit ⇒ retry later with backoff). Adapters that cannot prove it leave `acceptance` unset and take the default path.
+  if (err.acceptance === 'not_accepted' && (err.code === 'QUOTA_EXHAUSTED' || err.code === 'RATE_LIMITED')) {
+    d.update(j.id, x => { stopClock(x, d.now); delete x.lease; delete x.remoteRef; delete x.nextPollAt; delete x.phase; });
+    onSubmitFailure(d, d.job(j.id), err);
+    return;
+  }
   switch (err.code) {
     case 'CONTENT_POLICY': case 'INVALID_REQUEST': case 'REFERENCE_NOT_FOUND':
       failJob(d, j.id, err.code, err.message); return;

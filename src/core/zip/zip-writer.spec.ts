@@ -72,6 +72,10 @@ describe('AT-ZIP writer', () => {
     expect(r.parts[0]!.entries.map(e => e.crc32)).toEqual(entries.map(e => e.crc));
     expect(crc32Update(0, bytes('123456789'))).toBe(0xcbf43926);              // the standard check value
     expect(crc32Update(crc32Update(0, bytes('1234')), bytes('56789'))).toBe(0xcbf43926); // streaming
+    // slice-by-8 path and its byte-wise tail agree with zlib for every length mod 8 and every split point
+    const rnd = Uint8Array.from({ length: 77 }, (_, i) => (i * 167 + 13) & 0xff);
+    for (let len = 0; len <= rnd.length; len++) expect(crc32Update(0, rnd.subarray(0, len))).toBe(nodeCrc32(rnd.subarray(0, len)));
+    for (let cut = 0; cut <= rnd.length; cut++) expect(crc32Update(crc32Update(0, rnd.subarray(0, cut)), rnd.subarray(cut))).toBe(nodeCrc32(rnd));
   });
 
   it('03 non-ASCII names set flag bit 11 and round-trip (Arabic, CJK, emoji)', async () => {

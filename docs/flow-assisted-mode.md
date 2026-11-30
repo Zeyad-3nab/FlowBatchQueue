@@ -34,6 +34,24 @@ So the extension does everything except the Generate press: **one click per prom
    for any batch.
 6. The next prompt is prepared. Jobs run **one at a time** (one prompt box).
 
+### Accuracy rules
+
+- **Right image.** A result counts only if it is new since the prompt was prepared and the prompt was actually submitted.
+  While the prompt still sits unsent in the box, matching results (for example an older run of the same prompt) are
+  ignored. A row with exactly the prompt wins over a truncated row of another prompt that starts the same. The captured
+  original must look like that result's preview (64-bit perceptual hash, at most 12 bits apart). Otherwise it is refused
+  and Flow's own download continues normally.
+- **Original file.** Flow's Download button is tried twice. With **File quality: Original (preview if needed)** the WebP
+  preview is saved if both tries fail, and the job shows "Saved Flow's preview (WebP), not the original file". With
+  **Original only** the preview is never saved. The download is retried through the Download Manager and ends as a failed
+  download if the original stays unreadable.
+- **Errors.** Only error messages that appear after the prompt was prepared count. Each message is classified:
+  policy/safety ⇒ the job fails (CONTENT_POLICY, no retry). Out of credits or a limit ⇒ the job goes back to the queue and
+  the batch pauses (QUOTA_EXHAUSTED); press Resume when you have credits. "Too many requests" ⇒ the job is retried
+  automatically after a backoff (you press Generate again). Anything else ⇒ the job fails and you can retry it.
+- **Style.** "Before every prompt" / "After every prompt" wrap the same words around each prompt in the batch. They are
+  stored in the batch config, so Run again and Restore keep them.
+
 ## Safety properties
 
 | Situation | Behaviour |

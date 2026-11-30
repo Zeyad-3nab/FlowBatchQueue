@@ -42,12 +42,17 @@ export const MANIFEST_NAME = '_manifest.txt';
 
 // ───────────────────────────── CRC-32 ─────────────────────────────
 
-const TABLE = (() => {
-  const t = new Uint32Array(256);
+/** Slice-by-8 tables: T[k*256 + n] is the CRC of byte n followed by k zero bytes. T[0..255] is the classic table. */
+const T = (() => {
+  const t = new Uint32Array(256 * 8);
   for (let n = 0; n < 256; n++) {
     let c = n;
     for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
     t[n] = c >>> 0;
+  }
+  for (let n = 0; n < 256; n++) {
+    let c = t[n] as number;
+    for (let k = 1; k < 8; k++) { c = (t[c & 0xff] as number) ^ (c >>> 8); t[k * 256 + n] = c >>> 0; }
   }
   return t;
 })();
@@ -55,7 +60,16 @@ const TABLE = (() => {
 /** Streaming update: start with 0 (crc state is the finalised value; this wrapper handles the xor-in/out). */
 export function crc32Update(crc: number, bytes: Uint8Array): number {
   let c = (crc ^ 0xffffffff) >>> 0;
-  for (let i = 0; i < bytes.length; i++) c = (TABLE[(c ^ (bytes[i] as number)) & 0xff] as number) ^ (c >>> 8);
+  const n = bytes.length;
+  let i = 0;
+  for (const end = n - (n & 7); i < end; i += 8) {
+    const lo = (c ^ (bytes[i] as number) ^ ((bytes[i + 1] as number) << 8) ^ ((bytes[i + 2] as number) << 16) ^ ((bytes[i + 3] as number) << 24)) >>> 0;
+    c = (T[1792 + (lo & 0xff)] as number) ^ (T[1536 + ((lo >>> 8) & 0xff)] as number)
+      ^ (T[1280 + ((lo >>> 16) & 0xff)] as number) ^ (T[1024 + (lo >>> 24)] as number)
+      ^ (T[768 + (bytes[i + 4] as number)] as number) ^ (T[512 + (bytes[i + 5] as number)] as number)
+      ^ (T[256 + (bytes[i + 6] as number)] as number) ^ (T[bytes[i + 7] as number] as number);
+  }
+  for (; i < n; i++) c = (T[(c ^ (bytes[i] as number)) & 0xff] as number) ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
 

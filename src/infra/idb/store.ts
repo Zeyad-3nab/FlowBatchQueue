@@ -81,7 +81,10 @@ export class Store {
   // ───────────── reads ─────────────
   getBatch(id: BatchId): Promise<Batch | undefined> { return this.tx(['batches'], 'readonly', t => t.get<Batch>('batches', id)); }
   listBatches(): Promise<Batch[]> { return this.tx(['batches'], 'readonly', t => t.all<Batch>('batches')); }
-  async activeBatches(): Promise<Batch[]> { return (await this.listBatches()).filter(b => ACTIVE_BATCH.includes(b.status)); }
+  /** Through the `status` index: finished batches kept in history are never read on the tick path. */
+  activeBatches(): Promise<Batch[]> {
+    return this.tx(['batches'], 'readonly', async t => (await Promise.all(ACTIVE_BATCH.map(s => t.all<Batch>('batches', 'status', s)))).flat());
+  }
   jobsOf(batchId: BatchId): Promise<Job[]> { return this.tx(['jobs'], 'readonly', t => t.all<Job>('jobs', 'batchId', batchId)); }
 
   loadQueueState(batchId: BatchId): Promise<QueueState | undefined> {
@@ -149,7 +152,9 @@ export class Store {
       for (const c of changes) {
         switch (c.entity) {
           case 'job': {
-            touched = true;
+            // History shows batch fields, succeeded jobs' outputs and downloads. Poll/progress/lease updates don't change
+            // it, so they skip the history rebuild (which reads every download task of the batch).
+            if (!c.before || c.before.status !== c.after.status || c.before.result !== c.after.result) touched = true;
             const cur = await t.get<Job>('jobs', c.after.id);
             if (c.before ? (!cur || cur.rev !== c.before.rev) : cur !== undefined) throw new ConflictError(`job ${c.after.id}`);
             const row: Job = { ...c.after, rev: c.before ? c.before.rev + 1 : c.after.rev };

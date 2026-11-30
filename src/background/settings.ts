@@ -46,7 +46,7 @@ export function normalizeSettings(raw: unknown): Settings {
  */
 export function flowScheduling(s: SchedulingPolicy): SchedulingPolicy {
   return {
-    ...s, maxConcurrent: 1, minStaggerMs: 1000, pollIntervalMs: 2000, minPollIntervalMs: 1000,
+    ...s, maxConcurrent: 1, minStaggerMs: 300, pollIntervalMs: 1000, minPollIntervalMs: 1000,
     callTimeoutMs: 60_000, leaseTtlMs: 130_000, jobTimeoutMs: 30 * 60_000,
   };
 }

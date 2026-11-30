@@ -13,7 +13,7 @@ import {
 } from '../../adapters/flow-assist/shared';
 import type { FlowError } from '../../core/types';
 
-interface Waiter { tabId: number; key: string; resolve(b: BytesReply): void; reject(e: unknown): void; done: boolean }
+interface Waiter { tabId: number; mediaId: string; key: string; resolve(b: BytesReply): void; reject(e: unknown): void; done: boolean }
 
 export const CAPTURE_TIMEOUT_MS = 20_000;
 
@@ -51,7 +51,7 @@ export class ChromeFlowBridge implements FlowBridge {
 
   captureDownload(tabId: number, mediaId: string, trigger: () => Promise<void>, signal: AbortSignal): Promise<BytesReply> {
     return new Promise<BytesReply>((resolve, reject) => {
-      const w: Waiter = { tabId, key: mediaKey(mediaId), done: false, resolve: () => undefined, reject: () => undefined };
+      const w: Waiter = { tabId, mediaId, key: mediaKey(mediaId), done: false, resolve: () => undefined, reject: () => undefined };
       const finish = (f: () => void) => { if (w.done) return; w.done = true; clearTimeout(timer); this.waiters = this.waiters.filter(x => x !== w); f(); };
       w.resolve = b => finish(() => resolve(b));
       w.reject = e => finish(() => reject(e));
@@ -70,7 +70,7 @@ export class ChromeFlowBridge implements FlowBridge {
     if (!w) return false;
     void (async () => {
       try {
-        const r = (await chrome.tabs.sendMessage(w.tabId, { type: FLOW_MESSAGE, req: { op: 'fetchBlob', url } } satisfies FlowEnvelope)) as CsReply<BytesReply> | undefined;
+        const r = (await chrome.tabs.sendMessage(w.tabId, { type: FLOW_MESSAGE, req: { op: 'fetchBlob', url, mediaId: w.mediaId } } satisfies FlowEnvelope)) as CsReply<BytesReply> | undefined;
         if (r?.ok) {
           await chrome.downloads.cancel(item.id).catch(() => undefined);
           suggest();

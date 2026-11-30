@@ -14,7 +14,7 @@ import type {
   AdapterCapabilities, AdapterOutput, CallContext, FlowAdapter, GenerationRequest, PollOutcome, SessionInfo, SubmitOutcome,
 } from '../flow/FlowAdapter';
 import {
-  FLOW_ADAPTER_ID, FLOW_ASPECTS, FLOW_MODELS, base64ToBlob, decodeMediaRef, decodeRef, encodeMediaRef, encodeRef, flowLabelOf,
+  FLOW_ADAPTER_ID, FLOW_ASPECTS, FLOW_MODELS, base64ToBlob, classifyFailure, decodeMediaRef, decodeRef, encodeMediaRef, encodeRef, flowLabelOf,
   normalizePrompt,
   type BytesReply, type CsReply, type CsRequest, type PageErrorCode, type PingReply, type PrepareReply, type StatusReply,
 } from './shared';
@@ -30,8 +30,20 @@ export interface FlowBridge {
   captureDownload(tabId: number, mediaId: string, trigger: () => Promise<void>, signal: AbortSignal): Promise<BytesReply>;
 }
 
-export const POLL_WAITING_MS = 2_000;
-export const POLL_GENERATING_MS = 2_500;
+/** A poll is a cheap message to the content script; 1 s keeps the gap between "image ready" and "next prompt ready" short. */
+export const POLL_WAITING_MS = 1_000;
+export const POLL_GENERATING_MS = 1_000;
+/** Attempts at reading the original file through Flow's Download button before falling back to the preview. */
+export const ORIGINAL_TRIES = 2;
+/** `displayName` of an output that is Flow's recompressed WebP preview, not the original file. */
+export const PREVIEW_NAME = 'preview';
+
+/** Batch-wide style (adapterOptions.stylePrefix / styleSuffix) wrapped around every prompt. */
+export function withStyle(prompt: string, options: Record<string, unknown>): string {
+  const pre = typeof options.stylePrefix === 'string' ? normalizePrompt(options.stylePrefix) : '';
+  const suf = typeof options.styleSuffix === 'string' ? normalizePrompt(options.styleSuffix) : '';
+  return normalizePrompt([pre, prompt, suf].filter(Boolean).join(' ')).replace(/\s+([,.;:!?])/g, '$1');
+}
 
 const err = (code: FlowErrorCode, message: string, acceptance?: SubmitAcceptance, retryAfterMs?: number): FlowError =>
   ({ code, message, ...(acceptance ? { acceptance } : {}), ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) });
@@ -97,13 +109,15 @@ export class FlowAssistAdapter implements FlowAdapter {
     const modelLabel = flowLabelOf(req.model);
     if (!modelLabel) throw err('INVALID_REQUEST', `Unknown Flow model "${req.model}".`, NA);
     if (!(FLOW_ASPECTS as readonly string[]).includes(req.aspect)) throw err('INVALID_REQUEST', `Flow has no ${req.aspect} aspect ratio.`, NA);
-    const prompt = normalizePrompt(req.prompt.map(s => (s.t === 'text' ? s.text : '')).join(''));
-    if (!prompt) throw err('INVALID_REQUEST', 'Empty prompt.', NA);
+    const own = normalizePrompt(req.prompt.map(s => (s.t === 'text' ? s.text : '')).join(''));
+    if (!own) throw err('INVALID_REQUEST', 'Empty prompt.', NA);
+    const prompt = withStyle(own, req.options);
 
     const t = await this.tab(undefined, NA);
     const jobLabel = typeof req.options.jobLabel === 'string' ? req.options.jobLabel : 'the next prompt';
     const p = await this.call<PrepareReply>(t.tabId, { op: 'prepare', prompt, modelLabel, aspect: req.aspect, jobLabel }, ctx, NA);
-    return { kind: 'accepted', remoteRef: encodeRef({ project: p.project, prompt, model: modelLabel, aspect: req.aspect, at: p.preparedAt, before: p.before }), pollAfterMs: POLL_WAITING_MS };
+    const o = req.options.originalOnly === true ? { o: 1 as const } : {};
+    return { kind: 'accepted', remoteRef: encodeRef({ project: p.project, prompt, model: modelLabel, aspect: req.aspect, at: p.preparedAt, before: p.before, ...o }), pollAfterMs: POLL_WAITING_MS };
   }
 
   async poll(remoteRef: string, ctx: CallContext): Promise<PollOutcome> {
@@ -114,8 +128,14 @@ export class FlowAssistAdapter implements FlowAdapter {
     switch (s.state) {
       case 'waiting_user': return { kind: 'pending', progress: { label: 'Press Generate in the Flow tab' }, pollAfterMs: POLL_WAITING_MS };
       case 'generating': return { kind: 'pending', progress: { label: 'Generating in Flow…' }, pollAfterMs: POLL_GENERATING_MS };
-      // A failed generation fails the job (the user can retry it); CONTENT_POLICY when Flow says so.
-      case 'failed': throw err(/polic|safety|violat|not allowed/i.test(s.message) ? 'CONTENT_POLICY' : 'INVALID_REQUEST', `Flow: ${s.message}`);
+      // Flow refused our generation (nothing was made, so `not_accepted` is proven):
+      //  policy ⇒ the job fails, no retry · out of credits ⇒ the job goes back to the queue and the batch pauses
+      //  too many requests ⇒ retried later with backoff · anything else ⇒ the job fails (the user can retry it).
+      case 'failed': {
+        const kind = s.kind ?? classifyFailure(s.message);
+        const code: FlowErrorCode = kind === 'policy' ? 'CONTENT_POLICY' : kind === 'quota' ? 'QUOTA_EXHAUSTED' : kind === 'rate' ? 'RATE_LIMITED' : 'INVALID_REQUEST';
+        throw err(code, `Flow: ${s.message}`, 'not_accepted');
+      }
       // The prompt is gone and no Generate press was recorded for it (e.g. the page was reloaded): Flow was never asked, so
       // putting the same prompt back is safe. A result that does appear is still matched first on the next poll.
       case 'lost': {
@@ -124,34 +144,39 @@ export class FlowAssistAdapter implements FlowAdapter {
       }
       case 'done': {
         const outputs: AdapterOutput[] = [];
-        for (const id of s.mediaIds) outputs.push(await this.output(t, id, ctx));
+        for (const id of s.mediaIds) outputs.push(await this.output(t, id, ctx, ref.o === 1));
         return { kind: 'completed', result: { outputs, meta: { project: ref.project, mediaIds: s.mediaIds } } };
       }
     }
   }
 
-  private async output(t: FlowTab, mediaId: string, ctx: CallContext): Promise<AdapterOutput> {
-    const mediaRef = encodeMediaRef(t.project, mediaId);
-    const got = await this.bytes(t, mediaId, ctx).catch(() => undefined);
+  private async output(t: FlowTab, mediaId: string, ctx: CallContext, originalOnly: boolean): Promise<AdapterOutput> {
+    const mediaRef = encodeMediaRef(t.project, mediaId, originalOnly);
+    const got = await this.bytes(t, mediaId, ctx, originalOnly).catch(() => undefined);
     if (!got) return { kind: 'image', mime: 'image/jpeg', mediaRef };          // no bytes ⇒ re-acquired later via fetchAsset
-    return { kind: 'image', mime: got.mime, mediaRef, bytes: base64ToBlob(got.base64, got.mime), ...(got.mime === 'image/webp' ? { displayName: 'preview' } : {}) };
+    return { kind: 'image', mime: got.mime, mediaRef, bytes: base64ToBlob(got.base64, got.mime), ...(got.mime === 'image/webp' ? { displayName: PREVIEW_NAME } : {}) };
   }
 
-  /** Original (Download button) first, preview second. */
-  private async bytes(t: FlowTab, mediaId: string, ctx: CallContext): Promise<BytesReply> {
-    try {
-      return await this.bridge.captureDownload(t.tabId, mediaId, async () => { await this.call(t.tabId, { op: 'download', mediaId }, ctx); }, ctx.signal);
-    } catch (e) {
-      if (ctx.signal.aborted) throw e;
-      return this.call<BytesReply>(t.tabId, { op: 'preview', mediaId }, ctx);
+  /** The original (Flow's Download button), tried ORIGINAL_TRIES times; then the preview unless `originalOnly`. */
+  private async bytes(t: FlowTab, mediaId: string, ctx: CallContext, originalOnly: boolean): Promise<BytesReply> {
+    let last: unknown;
+    for (let i = 0; i < ORIGINAL_TRIES; i++) {
+      try {
+        return await this.bridge.captureDownload(t.tabId, mediaId, async () => { await this.call(t.tabId, { op: 'download', mediaId }, ctx); }, ctx.signal);
+      } catch (e) {
+        if (ctx.signal.aborted) throw e;
+        last = e;
+      }
     }
+    if (originalOnly) throw isFlowError(last) ? last : err('TRANSIENT', `The original file could not be read from Flow (${last instanceof Error ? last.message : String(last)}).`);
+    return this.call<BytesReply>(t.tabId, { op: 'preview', mediaId }, ctx);
   }
 
   async fetchAsset(output: { mediaRef: string }, ctx: CallContext): Promise<Blob> {
     const m = decodeMediaRef(output.mediaRef);
     if (!m) throw err('REFERENCE_NOT_FOUND', 'Not a Flow media reference.');
     const t = await this.tab(m.project);
-    const got = await this.bytes(t, m.mediaId, ctx);
+    const got = await this.bytes(t, m.mediaId, ctx, m.originalOnly);
     return base64ToBlob(got.base64, got.mime);
   }
 

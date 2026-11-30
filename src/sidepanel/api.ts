@@ -31,7 +31,8 @@ export function useChangeTick(): number {
     ch.onmessage = () => { if (!pending) { pending = true; setTimeout(() => { pending = false; bump(); }, 150); } };
     const vis = (): void => { if (document.visibilityState === 'visible') bump(); };
     document.addEventListener('visibilitychange', vis);
-    const iv = setInterval(bump, 5000);
+    // self-healing refresh only while the panel is visible (a hidden panel re-reads everything on becoming visible)
+    const iv = setInterval(() => { if (document.visibilityState === 'visible') bump(); }, 5000);
     return () => { ch.close(); document.removeEventListener('visibilitychange', vis); clearInterval(iv); };
   }, []);
   return n;

@@ -158,6 +158,48 @@ describe('Google Flow assisted mode (system)', () => {
     expect((await h.jobs(id))[0]?.lastError?.code).toBe('CONTENT_POLICY');
   });
 
+  it('"out of credits" puts the job back in the queue and pauses the batch; Resume finishes it', async () => {
+    const { h, flow } = await setup(f => { f.failNext = 'You\'re out of credits. Upgrade your plan to keep creating.'; });
+    const id = await h.start('needs credits', FLOW);
+    await h.runUntil(async () => (await h.batch(id))?.status === 'paused_system', 600_000);
+    const b = await h.batch(id);
+    expect(b?.pauseReason).toBe('QUOTA_EXHAUSTED');
+    const j = (await h.jobs(id))[0];
+    expect(j?.status).toBe('pending');
+    expect(j?.lastError?.code).toBe('QUOTA_EXHAUSTED');
+    expect(await h.invariants(id)).toEqual([]);
+    await h.ok('resumeBatch', { batchId: id });
+    await finish(h, id);
+    expect(flow.generations).toHaveLength(2);
+    expect((await h.batch(id))?.counts.succeeded).toBe(1);
+  });
+
+  it('"too many requests" is retried automatically after a backoff', async () => {
+    const { h, flow } = await setup(f => { f.failNext = 'Too many requests. Please try again later.'; });
+    const id = await h.start('busy moment', FLOW);
+    await finish(h, id);
+    expect(flow.generations).toHaveLength(2);
+    expect((await h.jobs(id))[0]?.status).toBe('succeeded');
+  });
+
+  it('a batch-wide style is wrapped around every prompt sent to Flow', async () => {
+    const { h, flow } = await setup();
+    const id = await h.start('a cat\n\na dog', { ...FLOW, adapterOptions: { stylePrefix: 'Watercolor painting of', styleSuffix: ', soft light' } });
+    await finish(h, id);
+    expect(flow.generations.map(g => g.prompt)).toEqual(['Watercolor painting of a cat, soft light', 'Watercolor painting of a dog, soft light']);
+  });
+
+  it('"Original only": when the original cannot be read, no preview is saved in its place', async () => {
+    const { h } = await setup(f => { f.captureFails = true; });
+    const id = await h.start('original please', { ...FLOW, adapterOptions: { originalOnly: true } });
+    await h.runUntil(async () => (await h.jobs(id))[0]?.status === 'succeeded', 600_000);
+    await h.advance(600_000);
+    const out = (await h.tasks(id)).filter(x => x.kind === 'output');
+    expect(out.some(t => t.status === 'completed')).toBe(false);
+    expect(out.some(t => t.filename.endsWith('.webp'))).toBe(false);
+    expect((await h.jobs(id))[0]?.result?.outputs[0]?.mediaRef.endsWith(':o')).toBe(true);
+  });
+
   it('if the original download cannot be read, the preview (WebP) is saved instead', async () => {
     const { h } = await setup(f => { f.captureFails = true; });
     const id = await h.start('preview fallback', FLOW);

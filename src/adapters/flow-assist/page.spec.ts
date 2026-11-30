@@ -150,7 +150,7 @@ describe('Flow page logic (fake Flow DOM)', () => {
     expect(document.querySelector<HTMLButtonElement>('button[aria-label="Start generation"]')!.disabled).toBe(false);
     expect(document.querySelector('[data-fbq-ready]')).not.toBeNull();
     expect(document.getElementById('fbq-ready-hint')?.textContent).toMatch(/prompt 1 is ready/);
-    expect(f.mem.v).toEqual({ prompt: REQ.prompt, at: f.now.t });
+    expect(f.mem.v).toEqual({ prompt: REQ.prompt, at: f.now.t, toasts: [] });
     expect(f.generateClicks).toEqual({ trusted: 0, untrusted: 0 });
   });
 
@@ -231,6 +231,50 @@ describe('Flow page logic (fake Flow DOM)', () => {
     recordUserSubmit(f.env);
     addResultRow(REQ.prompt, '', { withMedia: false, extra: '<span>Something went wrong. Try again</span>' });
     expect(status(f.env, { prompt: REQ.prompt, before: p.before, preparedAt: p.preparedAt })).toMatchObject({ state: 'failed' });
+  });
+
+  it('status never takes a matching result while our prompt is still unsubmitted in the box', async () => {
+    const p = await prepare(f.env, REQ);
+    addResultRow(REQ.prompt, 'feedbeef-0000-4000-8000-00000000000a');   // e.g. an older run of the same prompt rendered late
+    expect(status(f.env, { prompt: REQ.prompt, before: p.before, preparedAt: p.preparedAt })).toEqual({ state: 'waiting_user' });
+  });
+
+  it('status prefers the row with exactly our prompt over a truncated row of another prompt that starts the same', async () => {
+    const long = 'a red apple on a white table, studio light, close-up';
+    const p = await prepare(f.env, { ...REQ, prompt: long });
+    recordUserSubmit(f.env);
+    f.env.clearText(document.querySelector<HTMLElement>('.ProseMirror')!);
+    addResultRow(long, 'feedbeef-0000-4000-8000-00000000000b');
+    addResultRow('a red apple on a white table...', 'feedbeef-0000-4000-8000-00000000000c');   // newer, another prompt, truncated
+    expect(status(f.env, { prompt: long, before: p.before, preparedAt: p.preparedAt })).toEqual({ state: 'done', mediaIds: ['feedbeef-0000-4000-8000-00000000000b'] });
+  });
+
+  it('status: only error messages that appear AFTER the prompt was prepared count, and they are classified', async () => {
+    const stale = document.createElement('div');
+    stale.setAttribute('role', 'alert');
+    stale.textContent = 'Something went wrong loading your library';
+    document.body.append(stale);
+    const p = await prepare(f.env, REQ);
+    recordUserSubmit(f.env);
+    f.env.clearText(document.querySelector<HTMLElement>('.ProseMirror')!);
+    const q = { prompt: REQ.prompt, before: p.before, preparedAt: p.preparedAt };
+    f.now.t += 5_000;
+    expect(status(f.env, q)).toMatchObject({ state: 'generating' });
+    const fresh = document.createElement('div');
+    fresh.setAttribute('role', 'alert');
+    fresh.textContent = 'You have reached your daily limit. Try again tomorrow.';
+    document.body.append(fresh);
+    expect(status(f.env, q)).toMatchObject({ state: 'failed', kind: 'quota' });
+  });
+
+  it('fetchBlob with a media id refuses a file that is a different picture than the result', async () => {
+    const hashes: Record<string, string> = { blob: '00ff00ff00ff00ff', same: '00ff00ff00ff00fe', other: 'ff00ff00ff00ff00' };
+    let previewHash = hashes.same!;
+    f.env.imageHash = async buf => (new Uint8Array(buf)[0] === 0xff ? hashes.blob : previewHash);
+    await expect(fetchBlob(f.env, 'blob:https://flow.google.com/1', OLD)).resolves.toMatchObject({ mime: 'image/jpeg' });
+    previewHash = hashes.other!;
+    await expect(fetchBlob(f.env, 'blob:https://flow.google.com/1', OLD)).rejects.toThrow(/different picture/);
+    await expect(fetchBlob(f.env, 'blob:https://flow.google.com/1')).resolves.toMatchObject({ mime: 'image/jpeg' });   // no id ⇒ no check
   });
 
   it('recordUserSubmit ignores presses when the box holds something else', async () => {

@@ -84,6 +84,33 @@ describe('FlowAssistAdapter', () => {
     await expect(new FlowAssistAdapter(bridge({}).b).poll('demo:xyz', ctx())).rejects.toMatchObject({ code: 'REFERENCE_NOT_FOUND' });
   });
 
+  it('Flow failures map to the right engine codes, all proven not accepted', async () => {
+    const a = (message: string) => new FlowAssistAdapter(bridge({ status: { ok: true, data: { state: 'failed', message } } }).b).poll(ref(), ctx());
+    await expect(a('This prompt violates our policy')).rejects.toMatchObject({ code: 'CONTENT_POLICY', acceptance: 'not_accepted' });
+    await expect(a('You are out of credits')).rejects.toMatchObject({ code: 'QUOTA_EXHAUSTED', acceptance: 'not_accepted' });
+    await expect(a('Too many requests, slow down')).rejects.toMatchObject({ code: 'RATE_LIMITED', acceptance: 'not_accepted' });
+    await expect(a('Generation failed')).rejects.toMatchObject({ code: 'INVALID_REQUEST', acceptance: 'not_accepted' });
+  });
+
+  it('original only: two tries at the original, never the preview; the media reference remembers it', async () => {
+    const id = 'feedbeef-0000-4000-8000-000000000001';
+    let tries = 0;
+    const x = bridge({ status: { ok: true, data: { state: 'done', mediaIds: [id] } }, download: { ok: true, data: {} } }, { capture: async () => { tries++; throw new Error('no download'); } });
+    const r = await new FlowAssistAdapter(x.b).poll(ref({ o: 1 }), ctx());
+    expect(tries).toBe(2);
+    expect(x.sent.some(s => s.op === 'preview')).toBe(false);
+    expect(r.kind === 'completed' && r.result.outputs[0]).toMatchObject({ mediaRef: encodeMediaRef(P, id, true) });
+    expect(r.kind === 'completed' && r.result.outputs[0]?.bytes).toBeUndefined();
+    await expect(new FlowAssistAdapter(x.b).fetchAsset({ mediaRef: encodeMediaRef(P, id, true) }, ctx())).rejects.toBeDefined();
+  });
+
+  it('submit wraps the batch style around the prompt', async () => {
+    const { b, sent } = bridge({ prepare: { ok: true, data: { project: P, before: [], preparedAt: 1 } } });
+    const out = await new FlowAssistAdapter(b).submit(req({ options: { jobLabel: 'p', stylePrefix: ' Oil painting: ', styleSuffix: 'dramatic light' } }), ctx());
+    expect(sent[0]).toMatchObject({ op: 'prepare', prompt: 'Oil painting: a red apple dramatic light' });
+    expect(out.kind === 'accepted' && decodeRef(out.remoteRef)?.prompt).toBe('Oil painting: a red apple dramatic light');
+  });
+
   it('poll for a project whose tab is closed ⇒ NO_SESSION (the batch waits)', async () => {
     await expect(new FlowAssistAdapter(bridge({}).b).poll(ref({ project: 'ffffffff-0000-0000-0000-000000000000' }), ctx())).rejects.toMatchObject({ code: 'NO_SESSION' });
   });
@@ -146,7 +173,8 @@ describe('shared codec', () => {
     expect(decodeRef(ref())?.prompt).toBe('a red apple');
     expect(decodeRef('fa1:!!!')).toBeUndefined();
     expect(decodeRef('demo:abc')).toBeUndefined();
-    expect(decodeMediaRef(encodeMediaRef(P, 'abc-1'))).toEqual({ project: P, mediaId: 'abc-1' });
+    expect(decodeMediaRef(encodeMediaRef(P, 'abc-1'))).toEqual({ project: P, mediaId: 'abc-1', originalOnly: false });
+    expect(decodeMediaRef(encodeMediaRef(P, 'abc-1', true))).toEqual({ project: P, mediaId: 'abc-1', originalOnly: true });
     expect(decodeMediaRef('fa1m:bad')).toBeUndefined();
     expect(projectOfUrl(`https://flow.google.com/project/${P}?x=1`)).toBe(P);
     expect(projectOfUrl('https://flow.google.com/')).toBeUndefined();

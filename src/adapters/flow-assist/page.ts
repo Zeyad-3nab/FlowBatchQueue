@@ -8,11 +8,12 @@
  * already shows. No private endpoint, no anti-bot token handling, no page-script patching.
  */
 import {
-  FLOW_ORIGIN, mediaKey, normalizePrompt, projectOfUrl, bytesToBase64, sniffMime,
+  FLOW_ORIGIN, SAME_IMAGE_MAX_DISTANCE, classifyFailure, hashDistance, mediaKey, normalizePrompt, projectOfUrl, bytesToBase64, sniffMime,
   type BytesReply, type CsReply, type CsRequest, type PageErrorCode, type PingReply, type PrepareReply, type StatusReply,
 } from './shared';
 
-export interface Prepared { prompt: string; at: number; clickedAt?: number }
+/** `toasts`: messages already on screen when the prompt was prepared (only NEW ones can be about our generation). */
+export interface Prepared { prompt: string; at: number; clickedAt?: number; toasts?: string[] }
 
 export interface PageEnv {
   doc: Document;
@@ -26,6 +27,8 @@ export interface PageEnv {
   /** Per-tab memory that survives a page reload (sessionStorage in the real page). */
   memory: { get(): Prepared | undefined; set(p: Prepared | undefined): void };
   fetchBytes(url: string): Promise<{ buf: ArrayBuffer; type: string }>;
+  /** 64-bit perceptual hash (16 hex chars) of an encoded image, or undefined if it cannot be decoded. Optional. */
+  imageHash?(buf: ArrayBuffer, type: string): Promise<string | undefined>;
 }
 
 export const SEL = {
@@ -92,7 +95,7 @@ const panelOpen = (doc: Document): boolean => radio(doc, 'x1') !== undefined;
 const checked = (b: Element | undefined): boolean => b?.getAttribute('aria-checked') === 'true';
 
 async function waitFor(env: PageEnv, cond: () => boolean, ms: number): Promise<boolean> {
-  for (let t = 0; t <= ms; t += 100) { if (cond()) return true; await env.sleep(100); }
+  for (let t = 0; t <= ms; t += 50) { if (cond()) return true; await env.sleep(50); }
   return cond();
 }
 
@@ -185,7 +188,7 @@ export async function prepare(env: PageEnv, req: { prompt: string; modelLabel: s
     throw new PageError('UI_CHANGED', 'Flow did not accept the prompt text.');
   }
   const preparedAt = env.now();
-  env.memory.set({ prompt: want, at: preparedAt });
+  env.memory.set({ prompt: want, at: preparedAt, toasts: toastTexts(doc) });
   showReady(doc, req.jobLabel);
   return { project, before, preparedAt };
 }
@@ -218,30 +221,44 @@ function loaded(img: Element | null): boolean {
   return !!i && i.tagName === 'IMG' && i.complete !== false && (i.naturalWidth ?? 1) > 0 && !!i.getAttribute('src');
 }
 
+function toastTexts(doc: Document): string[] { return [...doc.querySelectorAll(SEL.toasts)].map(text).filter(Boolean); }
+
+const failed = (message: string): StatusReply => ({ state: 'failed', message: message.slice(0, 160), kind: classifyFailure(message) });
+
 export function status(env: PageEnv, req: { prompt: string; before: string[]; preparedAt: number }): StatusReply {
   const doc = env.doc;
   scrollResultsToTop(doc);
   const want = normalizePrompt(req.prompt);
   const before = new Set(req.before.map(mediaKey));
   const mine = env.memory.get();
-  const clicked = !!mine?.clickedAt && normalizePrompt(mine.prompt) === want && mine.at >= req.preparedAt - 1000 ? mine.clickedAt : undefined;
+  const ours = !!mine && normalizePrompt(mine.prompt) === want && mine.at >= req.preparedAt - 1000;
+  const clicked = ours && mine?.clickedAt ? mine.clickedAt : undefined;
+  // While our prompt still sits unsubmitted in the box, a matching result cannot be ours (e.g. an older run of the same prompt
+  // that the virtualised list only now rendered): never save it.
+  const submitted = clicked !== undefined || editorText(env) !== want;
 
-  for (const row of doc.querySelectorAll(SEL.row)) {
-    if (!promptMatches(promptOfRow(row), want)) continue;
-    const fresh = [...row.querySelectorAll(SEL.media)].filter(e => !before.has(mediaKey(e.getAttribute('data-media-id') ?? '')));
-    if (fresh.length) {
-      const ids = fresh.map(e => e.getAttribute('data-media-id') ?? '');
-      return fresh.every(e => loaded(e.tagName === 'IMG' ? e : e.querySelector('img'))) ? { state: 'done', mediaIds: ids } : { state: 'generating', ...(clicked ? { since: clicked } : {}) };
-    }
-    if (clicked && row.querySelector(SEL.media) === null) {
-      const t = text(row);
-      if (FAILURE_TEXT.test(t.replace(promptOfRow(row), ''))) return { state: 'failed', message: t.slice(0, 160) };
-      return { state: 'generating', since: clicked };
+  if (submitted) {
+    // Newest first (page order), but a row showing exactly our prompt wins over a truncated one that merely starts the same.
+    const rows = [...doc.querySelectorAll(SEL.row)].map(row => ({ row, p: promptOfRow(row) })).filter(x => promptMatches(x.p, want));
+    const exact = (p: string): number => (p === want || p.includes(want) ? 1 : 0);
+    rows.sort((a, b) => exact(b.p) - exact(a.p));
+    for (const { row, p } of rows) {
+      const fresh = [...row.querySelectorAll(SEL.media)].filter(e => !before.has(mediaKey(e.getAttribute('data-media-id') ?? '')));
+      if (fresh.length) {
+        const ids = fresh.map(e => e.getAttribute('data-media-id') ?? '');
+        return fresh.every(e => loaded(e.tagName === 'IMG' ? e : e.querySelector('img'))) ? { state: 'done', mediaIds: ids } : { state: 'generating', ...(clicked ? { since: clicked } : {}) };
+      }
+      if (clicked && row.querySelector(SEL.media) === null) {
+        const t = text(row);
+        if (FAILURE_TEXT.test(t.replace(p, ''))) return failed(t);
+        return { state: 'generating', since: clicked };
+      }
     }
   }
   if (clicked) {
-    const toast = [...doc.querySelectorAll(SEL.toasts)].map(text).find(t => FAILURE_TEXT.test(t));
-    if (toast && env.now() - clicked > 1500) return { state: 'failed', message: toast.slice(0, 160) };
+    const old = new Set(mine?.toasts ?? []);
+    const toast = toastTexts(doc).find(t => FAILURE_TEXT.test(t) && !old.has(t));
+    if (toast && env.now() - clicked > 1500) return failed(toast);
     return { state: 'generating', since: clicked };
   }
   if (editorText(env) === want) return { state: 'waiting_user' };
@@ -284,10 +301,35 @@ async function bytesOf(env: PageEnv, url: string, fallbackMime: string): Promise
   return { base64, mime: sniffMime(base64, type || fallbackMime) };
 }
 
-/** Only the blob URL that the Flow page created for its own download. */
-export function fetchBlob(env: PageEnv, url: string): Promise<BytesReply> {
+/**
+ * Only the blob URL that the Flow page created for its own download. With `mediaId`, the file must show the same picture as
+ * that result's preview (perceptual hash), so a different download the user started at the same moment is never saved as ours.
+ */
+export function fetchBlob(env: PageEnv, url: string, mediaId?: string): Promise<BytesReply> {
   if (!url.startsWith(`blob:${FLOW_ORIGIN}/`)) throw new PageError('REFUSED', 'Only Flow download blobs can be read.');
-  return bytesOf(env, url, 'image/jpeg');
+  return readVerified(env, url, mediaId);
+}
+
+async function readVerified(env: PageEnv, url: string, mediaId: string | undefined): Promise<BytesReply> {
+  const { buf, type } = await env.fetchBytes(url);
+  if (mediaId && env.imageHash) {
+    const src = previewSrc(env.doc, mediaId);
+    const pv = src ? await env.fetchBytes(src).catch(() => undefined) : undefined;
+    if (pv) {
+      const [a, b] = await Promise.all([env.imageHash(buf, type), env.imageHash(pv.buf, pv.type)]).catch(() => [undefined, undefined]);
+      if (a && b && hashDistance(a, b) > SAME_IMAGE_MAX_DISTANCE) throw new PageError('REFUSED', 'The downloaded file is a different picture than this result.');
+    }
+  }
+  const base64 = bytesToBase64(buf);
+  return { base64, mime: sniffMime(base64, type || 'image/jpeg') };
+}
+
+function previewSrc(doc: Document, mediaId: string): string | undefined {
+  if (!MEDIA_ID.test(mediaId)) return undefined;
+  const el = doc.querySelector(`[data-media-id="${mediaId}"]`);
+  const img = (el?.tagName === 'IMG' ? el : el?.querySelector('img')) as HTMLImageElement | null | undefined;
+  const src = img?.getAttribute('src') ?? '';
+  return src.startsWith(`${FLOW_ORIGIN}/`) ? src : undefined;
 }
 
 /** The preview image Flow already displays (WebP, full pixel size, recompressed). Used when the original cannot be read. */
@@ -333,7 +375,7 @@ export async function handle(env: PageEnv, req: CsRequest): Promise<CsReply> {
       case 'status': return { ok: true, data: status(env, req) };
       case 'clear': return { ok: true, data: clear(env, req.prompt) };
       case 'download': return { ok: true, data: download(env, req.mediaId) };
-      case 'fetchBlob': return { ok: true, data: await fetchBlob(env, req.url) };
+      case 'fetchBlob': return { ok: true, data: await fetchBlob(env, req.url, req.mediaId) };
       case 'preview': return { ok: true, data: await preview(env, req.mediaId) };
     }
   } catch (e) {

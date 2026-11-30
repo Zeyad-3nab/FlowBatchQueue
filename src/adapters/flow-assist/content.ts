@@ -25,7 +25,31 @@ const env: PageEnv = {
     const blob = await r.blob();
     return { buf: await blob.arrayBuffer(), type: blob.type };
   },
+  imageHash,
 };
+
+/** dHash: 9×8 grayscale thumbnail, one bit per "left pixel brighter than right". Robust to JPEG/WebP recompression and scaling. */
+async function imageHash(buf: ArrayBuffer, type: string): Promise<string | undefined> {
+  try {
+    const bmp = await createImageBitmap(new Blob([buf], { type: type || 'image/jpeg' }));
+    const c = new OffscreenCanvas(9, 8);
+    const g = c.getContext('2d', { willReadFrequently: true });
+    if (!g) return undefined;
+    g.drawImage(bmp, 0, 0, 9, 8);
+    bmp.close();
+    const d = g.getImageData(0, 0, 9, 8).data;
+    const lum = (x: number, y: number): number => { const i = (y * 9 + x) * 4; return 0.299 * (d[i] ?? 0) + 0.587 * (d[i + 1] ?? 0) + 0.114 * (d[i + 2] ?? 0); };
+    let hex = '';
+    for (let y = 0; y < 8; y++) {
+      let byte = 0;
+      for (let x = 0; x < 8; x++) byte = (byte << 1) | (lum(x, y) > lum(x + 1, y) ? 1 : 0);
+      hex += byte.toString(16).padStart(2, '0');
+    }
+    return hex;
+  } catch {
+    return undefined;   // undecodable ⇒ no verdict (the file is still checked for being Flow's own download blob)
+  }
+}
 
 // Capture phase: we see the user's click before Flow clears the prompt box.
 document.addEventListener('click', ev => {
