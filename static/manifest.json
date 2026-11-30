@@ -1,0 +1,55 @@
+{
+  "manifest_version": 3,
+  "name": "Flow Batch Queue",
+  "short_name": "Batch Queue",
+  "version": "0.2.0",
+  "description": "Queue hundreds of prompts and run them in your own Google Flow tab (you press Generate), with retries, dependencies and organised downloads. Includes an offline demo generator.",
+  "minimum_chrome_version": "120",
+  "permissions": [
+    "sidePanel",
+    "storage",
+    "unlimitedStorage",
+    "downloads",
+    "alarms",
+    "offscreen"
+  ],
+  "host_permissions": [
+    "https://flow.google.com/*"
+  ],
+  "background": {
+    "service_worker": "service-worker.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://flow.google.com/*"
+      ],
+      "js": [
+        "flow-content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "Flow Batch Queue",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  }
+}

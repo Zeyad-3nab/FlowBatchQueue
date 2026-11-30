@@ -1,0 +1,35 @@
+{
+  "name": "flow-batch-queue",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Independent MV3 batch queue: Google Flow assisted mode + offline demo generator",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src scripts",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm run lint && npm run test",
+    "coverage": "vitest run --coverage",
+    "perf": "vitest run --config vitest.perf.config.ts",
+    "test:ci": "vitest run --reporter=default --reporter=json --outputFile.json=test-results/last.json",
+    "test:repeat": "node scripts/test-repeat.mjs",
+    "build": "node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.300",
+    "@types/node": "^22.20.5",
+    "@vitest/coverage-v8": "^2.1.9",
+    "eslint": "^9.0.0",
+    "fake-indexeddb": "^6.0.0",
+    "happy-dom": "^15.11.7",
+    "typescript": "^5.6.0",
+    "typescript-eslint": "^8.0.0",
+    "vitest": "^2.1.0"
+  },
+  "overrides": {
+    "rollup": "npm:@rollup/wasm-node@^4.24.0"
+  },
+  "dependencies": {
+    "preact": "^10.24.3"
+  }
+}

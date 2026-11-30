@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "FlowBatchQueue P0 Spikes (throw-away)",
+  "version": "0.0.1",
+  "description": "Measures Chrome platform behaviour for the FlowBatchQueue design. Makes NO network requests. Load only in a disposable profile.",
+  "minimum_chrome_version": "120",
+  "permissions": ["alarms", "downloads", "offscreen", "storage", "unlimitedStorage"],
+  "background": { "service_worker": "sw.js", "type": "module" },
+  "action": { "default_title": "Open spike runner" }
+}

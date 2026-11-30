@@ -1,0 +1,53 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>FlowBatchQueue spikes</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 16px; max-width: 980px }
+  fieldset { margin: 12px 0 } button { margin: 2px } input { width: 70px }
+  pre { background: #111; color: #ddd; padding: 8px; max-height: 320px; overflow: auto; white-space: pre-wrap }
+</style>
+<h1>FlowBatchQueue P0 spikes <small>(disposable profile only · no network)</small></h1>
+<p id="env"></p>
+
+<fieldset><legend>S1 alarms</legend>
+  <button data-a="S1-start">start periodic 30 s + one-shot 6 s</button>
+  <button data-a="S1-stop">clear alarms</button>
+  <small>Then stop the worker at chrome://serviceworker-internals and watch the log for alarm lateness.</small>
+</fieldset>
+
+<fieldset><legend>S2 Web Locks</legend>
+  <button id="s2">run (worker holds lock, page probes)</button>
+</fieldset>
+
+<fieldset><legend>S3 blob / data URL downloads</legend>
+  Size MB <input id="mb" value="10" type="number">
+  <button id="s3-store">store test blob</button>
+  <button id="s3a">S3a download via offscreen blob URL</button>
+  <button id="s3b-delay">S3b delayed start: wait <input id="delay" value="300" type="number"> s then download (worker may stop meanwhile)</button><br>
+  <button id="s3c-destroy">S3c start download then destroy offscreen</button>
+  <button id="s3c-revoke">S3c start download then revoke URL</button><br>
+  <button id="s3d">S3d find max data: URL (page → downloads)</button>
+  <button id="s3e">S3e showSaveFilePicker stream stored blob</button>
+  <button id="s3-erase">S3c cleanup: cancel+erase last</button>
+</fieldset>
+
+<fieldset><legend>S5 IndexedDB staged storage (disposable profile!)</legend>
+  <button id="s5">run next stage</button> <button id="s5-reset">delete all S5 blobs</button>
+  <span id="s5state"></span>
+</fieldset>
+
+<fieldset><legend>S6 worker lifetime</legend>
+  <button data-a="S6-timers">arm 20/40/70 s timers</button>
+  <button id="s6-api">4 min event with API calls</button>
+  <button id="s6-silent">4 min event, no API calls</button>
+</fieldset>
+
+<fieldset><legend>S7 downloads API</legend>
+  <button id="s7">search all</button>
+</fieldset>
+
+<fieldset><legend>Log</legend>
+  <button id="show">show</button> <button id="export">export JSON</button> <button id="clear">clear</button>
+  <pre id="out"></pre>
+</fieldset>
+<script type="module" src="spike.js"></script>

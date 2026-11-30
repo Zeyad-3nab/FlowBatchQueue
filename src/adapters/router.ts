@@ -1,0 +1,47 @@
+/**
+ * RoutingAdapter: the service worker wires ONE FlowAdapter; this one forwards each call to the adapter that owns it.
+ *  - submit by model id (`flow-*` → Google Flow assisted, anything else → demo),
+ *  - poll / cancel by job reference prefix, fetchAsset by media reference prefix,
+ *  - connect (used only to resume NEEDS_SESSION pauses, which only Flow raises) → Flow.
+ * Both adapters are non-idempotent and abortable, so the merged contract is exact for both.
+ */
+import type { AssetRef } from '../core/types';
+import type { AdapterCapabilities, CallContext, FlowAdapter, GenerationRequest, PollOutcome, SessionInfo, SubmitOutcome } from './flow/FlowAdapter';
+import { MEDIA_PREFIX, REF_PREFIX, isFlowModel } from './flow-assist/shared';
+
+export const ROUTER_ID = 'flow+demo';
+
+export class RoutingAdapter implements FlowAdapter {
+  constructor(private readonly flow: FlowAdapter, private readonly demo: FlowAdapter) {}
+
+  capabilities(): AdapterCapabilities {
+    const d = this.demo.capabilities();
+    const f = this.flow.capabilities();
+    return {
+      ...d, id: ROUTER_ID, needsSession: false, submitIsIdempotent: false, supportsAbort: d.supportsAbort && f.supportsAbort,
+      models: [...f.models, ...d.models],
+    };
+  }
+
+  connect(ctx: CallContext): Promise<SessionInfo> { return this.flow.connect(ctx); }
+  listAssets(ctx: CallContext): Promise<AssetRef[]> { return this.demo.listAssets(ctx); }
+  uploadAsset(file: { name: string; mime: string; data: Blob }, ctx: CallContext): Promise<AssetRef> { return this.demo.uploadAsset(file, ctx); }
+
+  submit(req: GenerationRequest, ctx: CallContext): Promise<SubmitOutcome> {
+    return (isFlowModel(req.model) ? this.flow : this.demo).submit(req, ctx);
+  }
+
+  private byRef(ref: string): FlowAdapter { return ref.startsWith(REF_PREFIX) ? this.flow : this.demo; }
+
+  poll(remoteRef: string, ctx: CallContext): Promise<PollOutcome> { return this.byRef(remoteRef).poll(remoteRef, ctx); }
+
+  fetchAsset(output: { mediaRef: string; directUrl?: string }, ctx: CallContext): Promise<Blob> {
+    return (output.mediaRef.startsWith(MEDIA_PREFIX) ? this.flow : this.demo).fetchAsset(output, ctx);
+  }
+
+  async cancel(remoteRef: string, ctx: CallContext): Promise<void> {
+    const a = this.byRef(remoteRef);
+    if (!a.cancel) throw { code: 'INVALID_REQUEST', message: 'adapter cannot cancel' };
+    await a.cancel(remoteRef, ctx);
+  }
+}
