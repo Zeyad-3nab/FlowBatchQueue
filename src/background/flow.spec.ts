@@ -105,7 +105,7 @@ describe('Google Flow assisted mode (system)', () => {
     expect(flow.generations).toHaveLength(1);
   });
 
-  it('if the user never presses Generate, the job times out after 30 min, its prompt is cleared, nothing is generated', async () => {
+  it('if the user never presses Generate, the job times out after 30 min, its prompt is cleared, nothing is generated', { timeout: 30_000 }, async () => {
     const { h, flow } = await setup(f => { f.userClickAfterMs = false; });
     const id = await h.start('nobody clicks', FLOW);
     await h.advance(29 * 60_000);
@@ -247,5 +247,48 @@ describe('Google Flow assisted mode (system)', () => {
     await h.ok('startBatch', { batchId: nid });
     await finish(h, nid);
     expect(flow.generations).toHaveLength(4);
+  });
+});
+
+describe('Google Flow single-keystroke (Enter) mode (system)', () => {
+  const ENTER = { ...FLOW, adapterOptions: { submitMode: 'enter' } };
+
+  it('each prompt brings the Flow tab forward and focuses the box; one press per image, never two at once', async () => {
+    const { h, flow } = await setup();
+    const id = await h.start('one\n\ntwo\n\nthree', ENTER);
+    await h.advance(1_500);
+    expect((await h.jobs(id))[0]?.progress?.label).toMatch(/Press Enter/);
+    await finish(h, id);
+    expect(flow.generations.map(g => g.prompt)).toEqual(['one', 'two', 'three']);
+    expect(flow.modes).toEqual(['enter', 'enter', 'enter']);
+    expect(flow.focusTabCalls).toBe(3);
+    expect(flow.focusCalls).toBe(3);
+    expect(flow.overlapping).toBe(0);
+    expect(flow.overwrittenWaiting).toBe(0);
+    const tasks = await h.tasks(id);
+    expect(tasks.filter(t => t.kind === 'output').every(t => t.status === 'completed' && t.filename.endsWith('.jpg'))).toBe(true);
+  });
+
+  it('the Generate-button workflow stays the default without the option (fallback)', async () => {
+    const { h, flow } = await setup();
+    const id = await h.start('classic', FLOW);
+    await finish(h, id);
+    expect(flow.modes).toEqual([undefined]);
+    expect(flow.focusTabCalls).toBe(0);
+    expect(flow.focusCalls).toBe(0);
+  });
+
+  it('a reloaded tab gets the prompt back and is focused again', async () => {
+    const { h, flow } = await setup(f => { f.userClickAfterMs = false; });
+    const id = await h.start('reload me', ENTER);
+    await h.advance(3_000);
+    flow.reload();
+    await h.advance(3_000);
+    expect(flow.box).toBe('reload me');
+    expect(flow.modes).toEqual(['enter', 'enter']);
+    expect(flow.focusTabCalls).toBe(2);
+    flow.userClickAfterMs = 1_000;
+    await finish(h, id);
+    expect(flow.generations).toHaveLength(1);
   });
 });

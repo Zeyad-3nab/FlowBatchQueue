@@ -5,7 +5,12 @@
  * switch, "Start generation" (ignores untrusted clicks, like the real page), and `.batch-container` result rows.
  */
 import { beforeEach, describe, expect, it } from 'vitest';
-import { blockingOverlay, labelOf, clear, download, fetchBlob, handle, ping, prepare, preview, promptMatches, recordUserSubmit, status, type PageEnv, type Prepared } from './page';
+import {
+  blockingOverlay, labelOf, clear, download, fetchBlob, handle, ping, prepare, preview, promptMatches, recordUserSubmit, status,
+  gateUserSubmit, focusPrompt, editorFocused, hintText, refreshHint, INFLIGHT_MAX_MS, UNCONFIRMED_PRESS_MS, type PageEnv, type Prepared,
+  matchResult, promptOfRow, readClaims, claimedBy, releaseClaims,
+} from './page';
+import { AGENT20_PROMPTS, AGENT20_ROWS, agent20Id, agentRowHtml } from './fixtures/agent-validation-20';
 
 const PROJECT = '06f4fa5f-fd70-40cb-ab59-743fad3faea2';
 const OLD = '2eeba0ee-cfa6-447e-9b81-68bfc84d34f8';
@@ -150,7 +155,7 @@ describe('Flow page logic (fake Flow DOM)', () => {
     expect(document.querySelector<HTMLButtonElement>('button[aria-label="Start generation"]')!.disabled).toBe(false);
     expect(document.querySelector('[data-fbq-ready]')).not.toBeNull();
     expect(document.getElementById('fbq-ready-hint')?.textContent).toMatch(/prompt 1 is ready/);
-    expect(f.mem.v).toEqual({ prompt: REQ.prompt, at: f.now.t, toasts: [] });
+    expect(f.mem.v).toEqual({ prompt: REQ.prompt, at: f.now.t, toasts: [], label: 'prompt 1' });
     expect(f.generateClicks).toEqual({ trusted: 0, untrusted: 0 });
   });
 
@@ -339,5 +344,240 @@ describe('promptMatches', () => {
     expect(promptMatches('a red apple', 'a green apple')).toBe(false);
     expect(promptMatches('a red apple on a white table, extra', 'a red apple on a white')).toBe(true);
     expect(promptMatches('', 'x')).toBe(false);
+  });
+});
+
+describe('single-keystroke (Enter) workflow', () => {
+  let f: Fixture;
+  beforeEach(() => { f = buildFlow(); });
+  const ENTER = { ...REQ, mode: 'enter' as const };
+  const editor = (): HTMLElement => document.querySelector<HTMLElement>('.ProseMirror')!;
+  const gen = (): HTMLButtonElement => document.querySelector<HTMLButtonElement>('button[aria-label="Start generation"]')!;
+  const hint = (): HTMLElement | null => document.getElementById('fbq-ready-hint');
+  const q = (p: { before: string[]; preparedAt: number }, prompt = REQ.prompt) => ({ prompt, before: p.before, preparedAt: p.preparedAt });
+
+  it('prepare in Enter mode focuses the prompt box, outlines it and asks for Enter; never presses anything', async () => {
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    await prepare(f.env, ENTER);
+    expect(editorFocused(document)).toBe(true);
+    expect(f.mem.v).toMatchObject({ mode: 'enter', label: 'prompt 1' });
+    expect(hint()?.textContent).toMatch(/prompt 1 is ready\. Press Enter/);
+    expect(document.querySelector('[data-fbq-box="focus"]')).not.toBeNull();
+    expect(f.generateClicks).toEqual({ trusted: 0, untrusted: 0 });
+  });
+
+  it('click mode (fallback) keeps the original hint and outlines only Generate', async () => {
+    await prepare(f.env, REQ);
+    expect(f.mem.v?.mode).toBeUndefined();
+    expect(hint()?.textContent).toBe('Flow Batch Queue: prompt 1 is ready. Press Generate.');
+    expect(document.querySelector('[data-fbq-box]')).toBeNull();
+    expect(gen().hasAttribute('data-fbq-ready')).toBe(true);
+  });
+
+  it('focus loss: the hint says to click the box; clicking the hint puts the caret back', async () => {
+    await prepare(f.env, ENTER);
+    editor().blur();
+    refreshHint(f.env);                                        // what the content script does on focusout
+    expect(hint()?.textContent).toMatch(/Click here/);
+    expect(document.querySelector('[data-fbq-box="blur"]')).not.toBeNull();
+    hint()!.click();
+    expect(editorFocused(document)).toBe(true);
+    expect(hint()?.textContent).toMatch(/Press Enter/);
+  });
+
+  it('focusPrompt refuses when nothing of ours is waiting (nothing prepared, already submitted, dialog open)', async () => {
+    expect(focusPrompt(f.env)).toEqual({ focused: false });
+    await prepare(f.env, ENTER);
+    const d = document.createElement('div'); d.setAttribute('role', 'dialog'); d.textContent = 'Sign in'; document.body.append(d);
+    expect(focusPrompt(f.env)).toEqual({ focused: false });
+    d.remove();
+    expect(gateUserSubmit(f.env)).toBe('allow');
+    expect(focusPrompt(f.env)).toEqual({ focused: false });
+  });
+
+  it('handle answers the focus op', async () => {
+    await prepare(f.env, ENTER);
+    editor().blur();
+    expect(await handle(f.env, { op: 'focus' })).toEqual({ ok: true, data: { focused: true } });
+  });
+
+  it('the first Enter is allowed and recorded; a second Enter or an auto-repeat is blocked as a duplicate', async () => {
+    await prepare(f.env, ENTER);
+    expect(gateUserSubmit(f.env, { repeat: true })).toBe('duplicate');        // a held key never counts as the press
+    expect(f.mem.v?.clickedAt).toBeUndefined();
+    expect(gateUserSubmit(f.env)).toBe('allow');
+    expect(f.mem.v?.clickedAt).toBe(f.now.t);
+    expect(gateUserSubmit(f.env)).toBe('duplicate');                          // Flow has not emptied the box yet
+    expect(hint()?.textContent).toMatch(/already sent/);
+    expect(f.generateClicks).toEqual({ trusted: 0, untrusted: 0 });
+  });
+
+  it("presses about other text are ignored (Flow handles the user's own prompts as usual)", async () => {
+    expect(gateUserSubmit(f.env)).toBe('ignore');
+    await prepare(f.env, ENTER);
+    f.env.clearText(editor());
+    f.env.insertText(editor(), 'my own prompt');
+    expect(gateUserSubmit(f.env)).toBe('ignore');
+  });
+
+  it('Enter is blocked while Generate is disabled or a dialog is open', async () => {
+    await prepare(f.env, ENTER);
+    gen().disabled = true;
+    expect(gateUserSubmit(f.env)).toBe('not_ready');
+    gen().disabled = false;
+    const d = document.createElement('div'); d.setAttribute('role', 'dialog'); d.textContent = 'What is new'; document.body.append(d);
+    expect(gateUserSubmit(f.env)).toBe('not_ready');
+    d.remove();
+    expect(gateUserSubmit(f.env)).toBe('allow');
+  });
+
+  it('never a second generation while the previous one runs: the next prompt is blocked until that result is seen', async () => {
+    const p1 = await prepare(f.env, ENTER);
+    expect(gateUserSubmit(f.env)).toBe('allow');
+    f.env.clearText(editor());                                                // Flow took prompt 1 and emptied the box
+    await prepare(f.env, { ...ENTER, prompt: 'a green pear', jobLabel: 'prompt 2' });   // e.g. a second batch
+    expect(f.mem.v?.inflight).toMatchObject({ prompt: REQ.prompt });
+    expect(gateUserSubmit(f.env)).toBe('busy');
+    expect(hint()?.textContent).toMatch(/still generating/);
+    addResultRow(REQ.prompt, 'feedbeef-0000-4000-8000-000000000001');
+    expect(status(f.env, q(p1))).toMatchObject({ state: 'done' });          // prompt 1 finished ⇒ no longer blocks
+    expect(f.mem.v?.inflight).toBeUndefined();
+    expect(gateUserSubmit(f.env)).toBe('allow');
+  });
+
+  it('a seen result settles the press, so the next prompt of the same batch is not blocked', async () => {
+    const p1 = await prepare(f.env, ENTER);
+    gateUserSubmit(f.env);
+    f.env.clearText(editor());
+    addResultRow(REQ.prompt, 'feedbeef-0000-4000-8000-000000000002');
+    expect(status(f.env, q(p1))).toMatchObject({ state: 'done' });
+    await prepare(f.env, { ...ENTER, prompt: 'a green pear', jobLabel: 'prompt 2' });
+    expect(f.mem.v?.inflight).toBeUndefined();
+    expect(gateUserSubmit(f.env)).toBe('allow');
+  });
+
+  it('a stale in-flight generation stops blocking after INFLIGHT_MAX_MS', async () => {
+    await prepare(f.env, ENTER);
+    gateUserSubmit(f.env);
+    f.env.clearText(editor());
+    await prepare(f.env, { ...ENTER, prompt: 'a green pear', jobLabel: 'prompt 2' });
+    expect(gateUserSubmit(f.env)).toBe('busy');
+    f.now.t += INFLIGHT_MAX_MS;
+    expect(gateUserSubmit(f.env)).toBe('allow');
+  });
+
+  it('an Enter that Flow did not take (prompt still in the box, no row) goes back to waiting, and can be pressed again', async () => {
+    const p = await prepare(f.env, ENTER);
+    expect(gateUserSubmit(f.env)).toBe('allow');
+    expect(status(f.env, q(p))).toMatchObject({ state: 'generating' });
+    f.now.t += UNCONFIRMED_PRESS_MS + 1;
+    expect(status(f.env, q(p))).toEqual({ state: 'waiting_user' });
+    expect(f.mem.v?.clickedAt).toBeUndefined();
+    expect(hint()?.textContent).toMatch(/Press Enter/);
+    expect(gateUserSubmit(f.env)).toBe('allow');
+  });
+
+  it('a pending row for our prompt keeps the press even if the box was not emptied', async () => {
+    const p = await prepare(f.env, ENTER);
+    gateUserSubmit(f.env);
+    addResultRow(REQ.prompt, 'x', { withMedia: false });
+    f.now.t += UNCONFIRMED_PRESS_MS + 1;
+    expect(status(f.env, q(p))).toMatchObject({ state: 'generating' });
+    expect(f.mem.v?.clickedAt).toBeDefined();
+  });
+
+  it('hint texts', () => {
+    expect(hintText('prompt 3', 'enter', true)).toMatch(/prompt 3 is ready\. Press Enter/);
+    expect(hintText('prompt 3', 'enter', false)).toMatch(/Click here/);
+    expect(hintText('prompt 3', 'click', false)).toBe('Flow Batch Queue: prompt 3 is ready. Press Generate.');
+    expect(hintText('prompt 3', 'enter', true, 'busy')).toMatch(/still generating/);
+  });
+});
+
+describe('one-to-one result matching (real 20-row Flow Agent snapshot)', () => {
+  let f: Fixture;
+  const load = () => {
+    for (const img of document.querySelectorAll('img[data-media-id]')) {
+      Object.defineProperty(img, 'complete', { value: true, configurable: true });
+      Object.defineProperty(img, 'naturalWidth', { value: 1024, configurable: true });
+    }
+  };
+  beforeEach(() => {
+    f = buildFlow();
+    document.querySelector('.scroller')!.innerHTML = AGENT20_ROWS.map(([n, k]) => agentRowHtml(agent20Id(k), AGENT20_PROMPTS[n - 1]!)).join('');
+    load();
+  });
+  const expected = (n: number) => AGENT20_ROWS.filter(([m]) => AGENT20_PROMPTS[m - 1] === AGENT20_PROMPTS[n - 1]).map(([, k]) => k);
+  const job = (n: number) => `job-${n}`;
+  const match = (n: number, o: { exact?: boolean } = { exact: true }) =>
+    matchResult(f.env, { want: AGENT20_PROMPTS[n - 1]!, before: [], claimant: job(n), ...o });
+
+  it('the prompt text is read without the keyboard_return icon, word for word', () => {
+    const rows = [...document.querySelectorAll('.batch-container')].map(promptOfRow);
+    expect(rows[0]).toBe(AGENT20_PROMPTS[18]);
+    expect(rows.every(p => AGENT20_PROMPTS.includes(p))).toBe(true);
+  });
+
+  it('20 jobs get 20 distinct results; each matches its own prompt; the identical duck prompts get the two different rows', () => {
+    const got = AGENT20_PROMPTS.map((_, i) => match(i + 1));
+    expect(got.every(g => g.kind === 'done')).toBe(true);
+    const ids = got.map(g => (g.kind === 'done' ? g.ids : []));
+    expect(ids.every(x => x.length === 1)).toBe(true);
+    const keys = ids.map(x => x[0]!.slice(0, 8));
+    expect(new Set(keys).size).toBe(20);
+    for (let n = 1; n <= 20; n++) expect(expected(n)).toContain(keys[n - 1]);
+    expect(new Set([keys[9], keys[10]])).toEqual(new Set(['8ebf34a9', '9e0b6f2a']));
+  });
+
+  it('out-of-order polling (reverse, interleaved re-polls) still gives one result per job and stable answers', () => {
+    const first = new Map<number, string>();
+    for (let n = 20; n >= 1; n--) { const g = match(n); if (g.kind === 'done') first.set(n, g.ids[0]!); }
+    for (const n of [11, 10, 11, 3, 10]) { const g = match(n); expect(g.kind === 'done' && g.ids[0]).toBe(first.get(n)); }
+    expect(new Set(first.values()).size).toBe(20);
+  });
+
+  it('a third job with the same duck prompt finds nothing: an image is never saved under two jobs', () => {
+    match(10); match(11);
+    expect(matchResult(f.env, { want: AGENT20_PROMPTS[9]!, before: [], claimant: 'job-extra', exact: true })).toEqual({ kind: 'none' });
+  });
+
+  it('a rewritten prompt is never matched in exact (Agent) mode', () => {
+    document.querySelector('.scroller')!.innerHTML = agentRowHtml(agent20Id('aaaaaaaa'), 'A yellow rubber duck in a bathtub, studio photo.')
+      + agentRowHtml(agent20Id('bbbbbbbb'), `${AGENT20_PROMPTS[9]} Extra words added by the Agent.`);
+    load();
+    expect(match(10)).toEqual({ kind: 'none' });
+  });
+
+  it('a result that is still loading is not claimed yet', () => {
+    const img = document.querySelector(`img[data-media-id="${agent20Id('56bdb83c')}"]`)!;
+    Object.defineProperty(img, 'naturalWidth', { value: 0, configurable: true });
+    expect(match(1)).toEqual({ kind: 'generating' });
+    expect(readClaims(f.env)).toEqual({});
+  });
+
+  it('results that existed before the job (its `before` list) are never taken', () => {
+    expect(matchResult(f.env, { want: AGENT20_PROMPTS[9]!, before: [agent20Id('8ebf34a9')], claimant: 'j', exact: true }))
+      .toEqual({ kind: 'done', ids: [agent20Id('9e0b6f2a')] });
+  });
+
+  it('status op with claimants: two identical prompts in the classic modes also get distinct rows', async () => {
+    gateUserSubmit(f.env);                            // nothing prepared: ignored
+    const q = (claimant: string) => status(f.env, { prompt: AGENT20_PROMPTS[9]!, before: [], preparedAt: 1, claimant });
+    const a = q('A'); const b = q('B');
+    expect(a.state).toBe('done'); expect(b.state).toBe('done');
+    expect(a.state === 'done' && b.state === 'done' && a.mediaIds[0] !== b.mediaIds[0]).toBe(true);
+  });
+
+  it('a restored or retried job (same key, new submission) never gets its earlier image back', () => {
+    const p = AGENT20_PROMPTS[0]!;
+    expect(status(f.env, { prompt: p, before: [], preparedAt: 1, claimant: 'k|1' })).toMatchObject({ state: 'done', mediaIds: [agent20Id('56bdb83c')] });
+    // second run: the old image existed before it was prepared, and the claimant is the new submission
+    expect(status(f.env, { prompt: p, before: [agent20Id('56bdb83c')], preparedAt: 2, claimant: 'k|2' }).state).not.toBe('done');
+  });
+
+  it('releaseClaims frees a job\'s results', () => {
+    match(10);
+    releaseClaims(f.env, job(10));
+    expect(claimedBy(f.env, agent20Id('8ebf34a9'))).toBeUndefined();
   });
 });

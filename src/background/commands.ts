@@ -160,7 +160,7 @@ export class CommandRouter {
       if (!(FLOW_ASPECTS as readonly string[]).includes(config.aspect)) {
         throw new CmdError('INVALID_CONFIG', `Google Flow has no ${config.aspect} aspect ratio.`, { fields: [{ field: 'aspect', message: `Use one of ${FLOW_ASPECTS.join(', ')}` }] });
       }
-      config.scheduling = flowScheduling(config.scheduling);
+      config.scheduling = flowScheduling(config.scheduling, config.adapterOptions);
     }
     const issues = validateConfig(config, { submitIsIdempotent: caps.submitIsIdempotent, supportsAbort: caps.supportsAbort });
     if (issues.length) throw new CmdError('INVALID_CONFIG', 'The batch settings are invalid.', { fields: issues.map(i => ({ field: i.field, message: i.message })) });

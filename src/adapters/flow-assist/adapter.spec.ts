@@ -46,7 +46,7 @@ describe('FlowAssistAdapter', () => {
     expect(sent[0]).toEqual({ op: 'prepare', prompt: 'a red apple', modelLabel: 'Nano Banana 2.1', aspect: '1:1', jobLabel: 'prompt 1' });
     expect(out.kind).toBe('accepted');
     const r = decodeRef(out.kind === 'accepted' ? out.remoteRef : '');
-    expect(r).toEqual({ v: 1, project: P, prompt: 'a red apple', model: 'Nano Banana 2.1', aspect: '1:1', at: 42, before: ['2eeba0ee'] });
+    expect(r).toEqual({ v: 1, project: P, prompt: 'a red apple', model: 'Nano Banana 2.1', aspect: '1:1', at: 42, before: ['2eeba0ee'], j: 'k' });   // j: one-to-one claims
   });
 
   it.each([
@@ -259,5 +259,50 @@ describe('ChromeFlowBridge download capture', () => {
     vi.stubGlobal('chrome', { tabs: { sendMessage: vi.fn(async () => { throw new Error('Could not establish connection. Receiving end does not exist.'); }) } });
     const e = await new ChromeFlowBridge().send(2, { op: 'ping' }, new AbortController().signal).catch((x: FlowError) => x);
     expect(e).toMatchObject({ code: 'NO_SESSION', message: expect.stringMatching(/Reload the Google Flow tab/) });
+  });
+});
+
+describe('FlowAssistAdapter single-keystroke mode', () => {
+  const PREP = { ok: true as const, data: { project: P, before: [], preparedAt: 9 } };
+  const enterReq = () => req({ options: { jobLabel: 'prompt 1', submitMode: 'enter' } });
+
+  it('prepares in Enter mode, then brings the tab forward and focuses the prompt box; the reference remembers the mode', async () => {
+    const { b, sent } = bridge({ prepare: PREP, focus: { ok: true, data: { focused: true } } });
+    const order: string[] = [];
+    b.focusTab = async id => { order.push(`tab ${id}`); };
+    const send = b.send.bind(b);
+    b.send = async (t, r, s) => { order.push(r.op); return send(t, r, s); };
+    const out = await new FlowAssistAdapter(b).submit(enterReq(), ctx());
+    expect(sent[0]).toMatchObject({ op: 'prepare', mode: 'enter' });
+    expect(order).toEqual(['prepare', 'tab 3', 'focus']);
+    expect(decodeRef(out.kind === 'accepted' ? out.remoteRef : '')?.e).toBe(1);
+  });
+
+  it('a failure to focus never fails the (already prepared) job', async () => {
+    const { b } = bridge({ prepare: PREP, focus: { ok: false, code: 'UI_CHANGED', message: 'x' } });
+    b.focusTab = async () => { throw new Error('No tab with id: 3'); };
+    await expect(new FlowAssistAdapter(b).submit(enterReq(), ctx())).resolves.toMatchObject({ kind: 'accepted' });
+  });
+
+  it('without the option nothing is focused and the prepare request is unchanged (Generate-button fallback)', async () => {
+    const { b, sent } = bridge({ prepare: PREP });
+    let focused = 0;
+    b.focusTab = async () => { focused++; };
+    const out = await new FlowAssistAdapter(b).submit(req(), ctx());
+    expect(sent.map(s => s.op)).toEqual(['prepare']);
+    expect(sent[0]).not.toHaveProperty('mode');
+    expect(focused).toBe(0);
+    expect(decodeRef(out.kind === 'accepted' ? out.remoteRef : '')?.e).toBeUndefined();
+  });
+
+  it('poll labels and the restore after a lost prompt follow the mode', async () => {
+    const { b, sent } = bridge({ status: { ok: true, data: { state: 'waiting_user' } }, prepare: PREP, focus: { ok: true, data: { focused: true } } });
+    const a = new FlowAssistAdapter(b);
+    await expect(a.poll(ref({ e: 1 }), ctx())).resolves.toMatchObject({ progress: { label: 'Press Enter in the Flow tab' } });
+    const lost = bridge({ status: { ok: true, data: { state: 'lost' } }, prepare: PREP, focus: { ok: true, data: { focused: true } } });
+    await expect(new FlowAssistAdapter(lost.b).poll(ref({ e: 1 }), ctx())).resolves.toMatchObject({ progress: { label: /Press Enter/ } });
+    expect(lost.sent.map(s => s.op)).toEqual(['status', 'prepare', 'focus']);
+    expect(lost.sent[1]).toMatchObject({ mode: 'enter' });
+    void sent;
   });
 });

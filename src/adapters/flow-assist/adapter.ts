@@ -15,7 +15,8 @@ import type {
 } from '../flow/FlowAdapter';
 import {
   FLOW_ADAPTER_ID, FLOW_ASPECTS, FLOW_MODELS, base64ToBlob, classifyFailure, decodeMediaRef, decodeRef, encodeMediaRef, encodeRef, flowLabelOf,
-  normalizePrompt,
+  normalizePrompt, AGENT_BATCH_DEFAULT, AGENT_MAX_TRIES, agentBatchSizeOf,
+  type AgentBatchInfo, type AgentEnqueueReply, type AgentStatusReply, type FlowRef, type FlowSubmitMode,
   type BytesReply, type CsReply, type CsRequest, type PageErrorCode, type PingReply, type PrepareReply, type StatusReply,
 } from './shared';
 
@@ -28,7 +29,13 @@ export interface FlowBridge {
   send(tabId: number, req: CsRequest, signal: AbortSignal): Promise<CsReply>;
   /** Run `trigger` (which presses Flow's Download button) and return the bytes of the download it starts. */
   captureDownload(tabId: number, mediaId: string, trigger: () => Promise<void>, signal: AbortSignal): Promise<BytesReply>;
+  /** Make the tab the active tab of a focused window (single-keystroke mode). Optional: without it the tab stays where it is. */
+  focusTab?(tabId: number): Promise<void>;
 }
+
+/** adapterOptions.submitMode: 'enter' = single-keystroke workflow; 'agent' = Flow Agent batches; anything else = press Generate. */
+export const submitModeOf = (options: Record<string, unknown>): FlowSubmitMode =>
+  (options.submitMode === 'enter' || options.submitMode === 'agent' ? options.submitMode : 'click');
 
 /** A poll is a cheap message to the content script; 1 s keeps the gap between "image ready" and "next prompt ready" short. */
 export const POLL_WAITING_MS = 1_000;
@@ -114,19 +121,46 @@ export class FlowAssistAdapter implements FlowAdapter {
     const prompt = withStyle(own, req.options);
 
     const t = await this.tab(undefined, NA);
-    const jobLabel = typeof req.options.jobLabel === 'string' ? req.options.jobLabel : 'the next prompt';
-    const p = await this.call<PrepareReply>(t.tabId, { op: 'prepare', prompt, modelLabel, aspect: req.aspect, jobLabel }, ctx, NA);
     const o = req.options.originalOnly === true ? { o: 1 as const } : {};
-    return { kind: 'accepted', remoteRef: encodeRef({ project: p.project, prompt, model: modelLabel, aspect: req.aspect, at: p.preparedAt, before: p.before, ...o }), pollAfterMs: POLL_WAITING_MS };
+    const j = ctx.idempotencyKey ? { j: ctx.idempotencyKey } : {};
+    if (submitModeOf(req.options) === 'agent') {
+      // Flow Agent batch mode: only collected now; the page writes the batch instruction later and the USER sends it.
+      const job = ctx.idempotencyKey || `job-${ctx.now()}-${Math.random().toString(36).slice(2)}`;
+      const size = agentBatchSizeOf(req.options);
+      const r = await this.call<AgentEnqueueReply>(t.tabId, { op: 'agentEnqueue', job, prompt, model: modelLabel, aspect: req.aspect, size }, ctx, NA);
+      return {
+        kind: 'accepted',
+        remoteRef: encodeRef({ project: r.project, prompt, model: modelLabel, aspect: req.aspect, at: r.at, before: [], ...o, j: job, a: 1, z: size }),
+        pollAfterMs: POLL_WAITING_MS,
+      };
+    }
+    const jobLabel = typeof req.options.jobLabel === 'string' ? req.options.jobLabel : 'the next prompt';
+    const enter = submitModeOf(req.options) === 'enter';
+    const p = await this.call<PrepareReply>(t.tabId, { op: 'prepare', prompt, modelLabel, aspect: req.aspect, jobLabel, ...(enter ? { mode: 'enter' as const } : {}) }, ctx, NA);
+    if (enter) await this.present(t.tabId, ctx);
+    const e = enter ? { e: 1 as const } : {};
+    return { kind: 'accepted', remoteRef: encodeRef({ project: p.project, prompt, model: modelLabel, aspect: req.aspect, at: p.preparedAt, before: p.before, ...o, ...e, ...j }), pollAfterMs: POLL_WAITING_MS };
+  }
+
+  /**
+   * Single-keystroke mode: bring the Flow tab to the front, then put the caret in the prompt box. Best effort: the prompt is
+   * already prepared, so a failure here only means the user clicks the box (the on-page hint says so).
+   */
+  private async present(tabId: number, ctx: CallContext): Promise<void> {
+    try {
+      await this.bridge.focusTab?.(tabId);
+      await this.call(tabId, { op: 'focus' }, ctx);
+    } catch { /* the hint in the Flow tab still shows what to do */ }
   }
 
   async poll(remoteRef: string, ctx: CallContext): Promise<PollOutcome> {
     const ref = decodeRef(remoteRef);
     if (!ref) throw err('REFERENCE_NOT_FOUND', 'Not a Flow job reference.');
     const t = await this.tab(ref.project);
-    const s = await this.call<StatusReply>(t.tabId, { op: 'status', prompt: ref.prompt, before: ref.before, preparedAt: ref.at }, ctx);
+    if (ref.a === 1 && ref.j) return this.pollAgent(ref, t, ctx);
+    const s = await this.call<StatusReply>(t.tabId, { op: 'status', prompt: ref.prompt, before: ref.before, preparedAt: ref.at, ...(ref.j ? { claimant: `${ref.j}|${ref.at}` } : {}) }, ctx);
     switch (s.state) {
-      case 'waiting_user': return { kind: 'pending', progress: { label: 'Press Generate in the Flow tab' }, pollAfterMs: POLL_WAITING_MS };
+      case 'waiting_user': return { kind: 'pending', progress: { label: ref.e ? 'Press Enter in the Flow tab' : 'Press Generate in the Flow tab' }, pollAfterMs: POLL_WAITING_MS };
       case 'generating': return { kind: 'pending', progress: { label: 'Generating in Flow…' }, pollAfterMs: POLL_GENERATING_MS };
       // Flow refused our generation (nothing was made, so `not_accepted` is proven):
       //  policy ⇒ the job fails, no retry · out of credits ⇒ the job goes back to the queue and the batch pauses
@@ -139,13 +173,62 @@ export class FlowAssistAdapter implements FlowAdapter {
       // The prompt is gone and no Generate press was recorded for it (e.g. the page was reloaded): Flow was never asked, so
       // putting the same prompt back is safe. A result that does appear is still matched first on the next poll.
       case 'lost': {
-        await this.call<PrepareReply>(t.tabId, { op: 'prepare', prompt: ref.prompt, modelLabel: ref.model, aspect: ref.aspect, jobLabel: 'this prompt' }, ctx);
-        return { kind: 'pending', progress: { label: 'Prompt restored. Press Generate in the Flow tab' }, pollAfterMs: POLL_WAITING_MS };
+        await this.call<PrepareReply>(t.tabId, { op: 'prepare', prompt: ref.prompt, modelLabel: ref.model, aspect: ref.aspect, jobLabel: 'this prompt', ...(ref.e ? { mode: 'enter' as const } : {}) }, ctx);
+        if (ref.e) await this.present(t.tabId, ctx);
+        return { kind: 'pending', progress: { label: `Prompt restored. Press ${ref.e ? 'Enter' : 'Generate'} in the Flow tab` }, pollAfterMs: POLL_WAITING_MS };
       }
       case 'done': {
         const outputs: AdapterOutput[] = [];
         for (const id of s.mediaIds) outputs.push(await this.output(t, id, ctx, ref.o === 1));
         return { kind: 'completed', result: { outputs, meta: { project: ref.project, mediaIds: s.mediaIds } } };
+      }
+    }
+  }
+
+  /**
+   * Flow Agent batch mode. Every job is still checked on its own: only a result row with exactly this job's prompt, claimed by
+   * this job, completes it. The Agent saying "all images were generated" never does.
+   */
+  private async pollAgent(ref: FlowRef, t: FlowTab, ctx: CallContext): Promise<PollOutcome> {
+    const job = ref.j as string;
+    const s = await this.call<AgentStatusReply>(t.tabId, { op: 'agentStatus', job }, ctx);
+    const name = (b: AgentBatchInfo): string => `Flow Agent batch ${b.seq}`;
+    const unmatched = (b: AgentBatchInfo): string =>
+      (b.unmatched ? ` · ${b.unmatched} result${b.unmatched === 1 ? '' : 's'} match no prompt (rewritten by the Agent?) and are not saved` : '');
+    const pending = (label: string): PollOutcome => ({ kind: 'pending', progress: { label }, pollAfterMs: POLL_WAITING_MS });
+    const enqueueAgain = () => this.call<AgentEnqueueReply>(t.tabId, { op: 'agentEnqueue', job, prompt: ref.prompt, model: ref.model, aspect: ref.aspect, size: ref.z ?? AGENT_BATCH_DEFAULT }, ctx);
+    switch (s.state) {
+      case 'queued':
+        return pending(`${name(s.batch)}: ${s.batch.count} of up to ${s.batch.size} prompts collected${s.note ? `. ${s.note}` : ''}`);
+      case 'waiting_user':
+        if (s.sealedNow) await this.present(t.tabId, ctx);
+        return pending(`${name(s.batch)} (${s.batch.count} prompt${s.batch.count === 1 ? '' : 's'}) is ready: press Enter in the Flow tab to send it${s.note ? `. ${s.note}` : ''}`);
+      case 'generating':
+        return { kind: 'pending', progress: { label: `${name(s.batch)}: ${s.batch.received}/${s.batch.count} images received${unmatched(s.batch)}` }, pollAfterMs: POLL_GENERATING_MS };
+      case 'failed': {
+        const kind = s.kind ?? classifyFailure(s.message);
+        const code: FlowErrorCode = kind === 'policy' ? 'CONTENT_POLICY' : kind === 'quota' ? 'QUOTA_EXHAUSTED' : kind === 'rate' ? 'RATE_LIMITED' : 'INVALID_REQUEST';
+        throw err(code, `Flow: ${s.message}`, 'not_accepted');
+      }
+      case 'missing': {
+        if (s.tries < AGENT_MAX_TRIES) {
+          await enqueueAgain();
+          return pending(s.agentError
+            ? `Flow Agent replied with an error in ${name(s.batch)}${s.agentText ? ` ("${lastSentence(s.agentText)}")` : ''}; no image was made for this prompt, so it goes into the next batch. Press Enter again when it is ready`
+            : `No image for this prompt in ${name(s.batch)}; it goes into the next batch`);
+        }
+        const why = s.agentText && classifyFailure(s.agentText) === 'policy' ? 'CONTENT_POLICY' : 'INVALID_REQUEST';
+        throw err(why, `Flow Agent made no image for this prompt in ${s.tries} batches${s.agentText ? `. The Agent said: "${lastSentence(s.agentText)}"` : ''}`, 'not_accepted');
+      }
+      // The page has no record of this job (its memory was lost): put it into the next batch. A result already made for it
+      // would be unclaimed, so it is matched again first; claims keep one image from being saved twice.
+      case 'lost':
+        await enqueueAgain();
+        return pending('Prompt restored to the next Flow Agent batch');
+      case 'done': {
+        const outputs: AdapterOutput[] = [];
+        for (const id of s.mediaIds) outputs.push(await this.output(t, id, ctx, ref.o === 1));
+        return { kind: 'completed', result: { outputs, meta: { project: ref.project, mediaIds: s.mediaIds, agentBatch: s.batch.seq } } };
       }
     }
   }
@@ -184,8 +267,15 @@ export class FlowAssistAdapter implements FlowAdapter {
     const ref = decodeRef(remoteRef);
     if (!ref) throw err('REFERENCE_NOT_FOUND', 'Not a Flow job reference.');
     const t = await this.tab(ref.project);
+    if (ref.a === 1 && ref.j) { await this.call(t.tabId, { op: 'agentCancel', job: ref.j }, ctx); return; }
     await this.call(t.tabId, { op: 'clear', prompt: ref.prompt }, ctx);
   }
+}
+
+/** The part of the Agent's reply worth showing: its error sentence, else its last words. */
+export function lastSentence(text: string): string {
+  const m = /(something went wrong|an error occurred|couldn.?t (?:complete|process|finish))[^.!?]*[.!?]?(\s*please try again[^.!?]*[.!?]?)?/i.exec(text);
+  return (m ? m[0] : text.slice(-100)).trim();
 }
 
 function isFlowError(e: unknown): e is FlowError {

@@ -3,17 +3,39 @@
  * Flow's visible interface, located by the selectors recorded in docs/g1-route-b-spike.md:
  *  - fill the prompt box and pick settings (Flow accepts script input for these),
  *  - NEVER press Generate: the user does that (Flow ignores untrusted clicks on it and we do not work around it),
+ *  - single-keystroke mode: put the caret in the prompt box so the user's own Enter starts the generation. Flow's ProseMirror
+ *    keymap binds plain Enter to the same `submit` as Generate and Shift+Enter to a line break (read from Flow's bundle on
+ *    2026-11-30). We never dispatch a key or click; we only BLOCK a user press that would be a duplicate or would start a
+ *    second generation while ours is still running,
  *  - watch the media list for the new result, and press the result's own Download button.
  * Bytes are read only from `blob:` URLs created by the Flow page for its own downloads, or from the preview image the page
  * already shows. No private endpoint, no anti-bot token handling, no page-script patching.
  */
 import {
   FLOW_ORIGIN, SAME_IMAGE_MAX_DISTANCE, classifyFailure, hashDistance, mediaKey, normalizePrompt, projectOfUrl, bytesToBase64, sniffMime,
-  type BytesReply, type CsReply, type CsRequest, type PageErrorCode, type PingReply, type PrepareReply, type StatusReply,
+  type BytesReply, type CsReply, type CsRequest, type FocusReply, type PageErrorCode, type PingReply, type PrepareReply, type StatusReply,
+  type SubmitMode,
 } from './shared';
+import { agentCancel, agentEnqueue, agentGate, agentLabel, agentStatus, agentWaiting, serialized } from './agent';
 
-/** `toasts`: messages already on screen when the prompt was prepared (only NEW ones can be about our generation). */
-export interface Prepared { prompt: string; at: number; clickedAt?: number; toasts?: string[] }
+/** A prompt the user submitted whose result has not been seen yet. */
+export interface Inflight { prompt: string; clickedAt: number }
+
+/**
+ * `toasts`: messages already on screen when the prompt was prepared (only NEW ones can be about our generation).
+ * `mode`/`label`: how the user is asked to submit, and the job's name for the hint.
+ * `settled`: the status check saw this prompt's result (or its failure). `inflight`: an earlier submitted prompt of ours that
+ * is still generating; while it is, a press for this prompt is blocked (one generation at a time).
+ */
+export interface Prepared {
+  prompt: string; at: number; clickedAt?: number; toasts?: string[];
+  mode?: SubmitMode; label?: string; settled?: true; inflight?: Inflight;
+}
+
+/** After this long a submitted generation no longer blocks the next prompt (Flow images take well under a minute). */
+export const INFLIGHT_MAX_MS = 3 * 60_000;
+/** A recorded press whose prompt is still in the box after this long was not taken by Flow: the prompt waits again. */
+export const UNCONFIRMED_PRESS_MS = 6_000;
 
 export interface PageEnv {
   doc: Document;
@@ -29,6 +51,63 @@ export interface PageEnv {
   fetchBytes(url: string): Promise<{ buf: ArrayBuffer; type: string }>;
   /** 64-bit perceptual hash (16 hex chars) of an encoded image, or undefined if it cannot be decoded. Optional. */
   imageHash?(buf: ArrayBuffer, type: string): Promise<string | undefined>;
+  /**
+   * More per-tab memory that survives a reload (sessionStorage `fbq.<key>` in the real page): result claims, Flow Agent batches.
+   * Optional: without it the values live in memory for this env only (tests).
+   */
+  kv?: { get(key: string): unknown; set(key: string, value: unknown): void };
+}
+
+const localKv = new WeakMap<PageEnv, Map<string, unknown>>();
+export function kvGet<T>(env: PageEnv, key: string): T | undefined {
+  if (env.kv) return env.kv.get(key) as T | undefined;
+  return localKv.get(env)?.get(key) as T | undefined;
+}
+export function kvSet(env: PageEnv, key: string, value: unknown): void {
+  if (env.kv) { env.kv.set(key, value); return; }
+  let m = localKv.get(env);
+  if (!m) { m = new Map(); localKv.set(env, m); }
+  if (value === undefined) m.delete(key); else m.set(key, value);
+}
+
+// ───────────── result claims: one result ⇄ one job ─────────────
+
+/** mediaKey (first 8 chars of a media id) → the job that took that result, and when. */
+export type Claims = Record<string, { c: string; t: number }>;
+const CLAIMS_KEY = 'claims';
+/** Claims older than this are forgotten (results that old are never matched again: they are in every job's `before`). */
+export const CLAIM_TTL_MS = 7 * 24 * 3600_000;
+const CLAIMS_MAX = 2000;
+
+export function readClaims(env: PageEnv): Claims {
+  const c = kvGet<Claims>(env, CLAIMS_KEY);
+  return c && typeof c === 'object' ? c : {};
+}
+
+function writeClaims(env: PageEnv, c: Claims): void {
+  const now = env.now();
+  let entries = Object.entries(c).filter(([, v]) => now - v.t < CLAIM_TTL_MS);
+  if (entries.length > CLAIMS_MAX) entries = entries.sort((a, b) => b[1].t - a[1].t).slice(0, CLAIMS_MAX);
+  kvSet(env, CLAIMS_KEY, Object.fromEntries(entries));
+}
+
+/** Record that `claimant` took the results `ids`. Refuses (false) if any of them already belongs to another job. */
+export function claim(env: PageEnv, claimant: string, ids: string[]): boolean {
+  const c = readClaims(env);
+  if (ids.some(id => { const o = c[mediaKey(id)]; return o && o.c !== claimant; })) return false;
+  for (const id of ids) c[mediaKey(id)] = { c: claimant, t: env.now() };
+  writeClaims(env, c);
+  return true;
+}
+
+export function claimedBy(env: PageEnv, id: string): string | undefined { return readClaims(env)[mediaKey(id)]?.c; }
+
+/** Forget a job's claims (its result was not used, e.g. the job was cancelled before saving). */
+export function releaseClaims(env: PageEnv, claimant: string): void {
+  const c = readClaims(env);
+  let changed = false;
+  for (const [k, v] of Object.entries(c)) if (v.c === claimant) { delete c[k]; changed = true; }
+  if (changed) writeClaims(env, c);
 }
 
 export const SEL = {
@@ -37,6 +116,8 @@ export const SEL = {
   settings: 'button[aria-label="Settings trigger"]',
   model: 'button[aria-label="Select model family"]',
   agent: 'button[aria-label="Flow Agent"]',
+  /** present only while the prompt box is in Flow Agent mode */
+  agentSettings: 'button[aria-label="Agent settings"]',
   row: '.batch-container',
   media: '[data-media-id]',
   download: 'button[aria-label="Download"]',
@@ -48,7 +129,8 @@ export class PageError extends Error {
   constructor(readonly code: PageErrorCode, message: string) { super(message); }
 }
 
-const FAILURE_TEXT = /\b(failed|error|couldn.?t|could not|unable|violat|policy|not allowed|try again)\b/i;
+/** Words of an error tile or toast. Stems, so "violates" and "policies" count (a bare \bviolat\b never matched them). */
+export const FAILURE_TEXT = /\b(failed|error|couldn.?t|could not|unable|violat\w*|polic(?:y|ies)|not allowed|try again)\b/i;
 const MEDIA_ID = /^[0-9a-z-]{8,64}$/i;
 
 const text = (el: Element | null | undefined): string => normalizePrompt(el?.textContent ?? '');
@@ -94,7 +176,7 @@ const radio = (doc: Document, label: string): HTMLButtonElement | undefined => r
 const panelOpen = (doc: Document): boolean => radio(doc, 'x1') !== undefined;
 const checked = (b: Element | undefined): boolean => b?.getAttribute('aria-checked') === 'true';
 
-async function waitFor(env: PageEnv, cond: () => boolean, ms: number): Promise<boolean> {
+export async function waitFor(env: PageEnv, cond: () => boolean, ms: number): Promise<boolean> {
   for (let t = 0; t <= ms; t += 50) { if (cond()) return true; await env.sleep(50); }
   return cond();
 }
@@ -118,7 +200,7 @@ export function ping(env: PageEnv): PingReply {
   const overlay = blockingOverlay(env.doc);
   const cur = text(editor);
   const mine = env.memory.get();
-  const busy = cur !== '' && !(mine && normalizePrompt(mine.prompt) === cur && !mine.clickedAt);
+  const busy = cur !== '' && !(mine && normalizePrompt(mine.prompt) === cur && !mine.clickedAt) && !agentWaiting(env);   // our own batch instruction is not "other text"
   return { ...(project ? { project } : {}), ready: !!project && !!editor, ...(overlay ? { overlay } : {}), busy };
 }
 
@@ -152,15 +234,42 @@ async function applySettings(env: PageEnv, modelLabel: string, aspect: string): 
   await waitFor(env, () => !panelOpen(doc), 3000);
 }
 
-function agentIsOn(doc: Document): boolean {
+/**
+ * The element around the prompt box that also holds Flow Agent's controls, if the prompt box belongs to the Agent: the
+ * closest ancestor of the editor containing an "Agent settings" button, without climbing into the results list.
+ * Two live layouts:
+ *  - 2026-11-30: a prompt box at the bottom with a "Flow Agent" switch; switched on, the box gets an "Agent settings" button
+ *    (the switch keeps aria-pressed="false", so it cannot be trusted);
+ *  - 2026-12-01: Flow Agent is a chat panel on the right ("Open session history", "Agent settings", its own prompt box) and
+ *    there is no switch; the panel's box is the only prompt box.
+ */
+export function agentContainer(doc: Document): Element | undefined {
+  const ed = findEditor(doc);
+  for (let el = ed?.parentElement; el && el !== doc.body; el = el.parentElement) {
+    if (el.querySelector(SEL.row)) return undefined;
+    if (el.querySelector(SEL.agentSettings)) return el;
+  }
+  return undefined;
+}
+
+/** Is the prompt box in Flow Agent mode? (see agentContainer) */
+export function agentModeOn(doc: Document): boolean {
+  if (agentContainer(doc)) return true;
   const a = doc.querySelector(SEL.agent);
   return !!a && (a.getAttribute('aria-pressed') === 'true' || a.getAttribute('aria-checked') === 'true' || /spark_on/.test(a.textContent ?? ''));
 }
 
-export async function prepare(env: PageEnv, req: { prompt: string; modelLabel: string; aspect: string; jobLabel: string }): Promise<PrepareReply> {
+/** The submitted generation that should still block a new one, if any (own unsettled press, else the carried one). */
+function activeInflight(env: PageEnv, mine: Prepared | undefined): Inflight | undefined {
+  if (!mine) return undefined;
+  const c = mine.clickedAt && !mine.settled ? { prompt: mine.prompt, clickedAt: mine.clickedAt } : mine.inflight;
+  return c && env.now() - c.clickedAt < INFLIGHT_MAX_MS ? c : undefined;
+}
+
+export async function prepare(env: PageEnv, req: { prompt: string; modelLabel: string; aspect: string; jobLabel: string; mode?: SubmitMode }): Promise<PrepareReply> {
   const doc = env.doc;
   const project = projectOfUrl(env.href());
-  const editor = findEditor(doc);
+  let editor = findEditor(doc);
   if (!project || !editor) throw new PageError('NO_SESSION', 'Open a Google Flow project (signed in) in this tab.');
   const overlay = blockingOverlay(doc);
   if (overlay) throw new PageError('NO_SESSION', `Close the dialog in Flow first ("${overlay}").`);
@@ -174,10 +283,17 @@ export async function prepare(env: PageEnv, req: { prompt: string; modelLabel: s
     env.clearText(editor);
   }
 
+  // Newer layout: the only prompt box is Flow Agent's chat; a prompt typed there would go to the Agent, not straight to Generate.
+  if (agentModeOn(doc) && !doc.querySelector(SEL.agent)) {
+    throw new PageError('NO_SESSION', 'Flow shows only the Flow Agent chat, so a single prompt cannot be generated directly. Choose "Flow Agent batch", or switch Flow back to its normal prompt box.');
+  }
   await applySettings(env, req.modelLabel, req.aspect);
-  if (agentIsOn(doc)) {
-    doc.querySelector<HTMLButtonElement>(SEL.agent)?.click();
-    if (!await waitFor(env, () => !agentIsOn(doc), 2000)) throw new PageError('UI_CHANGED', 'Could not switch Flow Agent off.');
+  if (agentModeOn(doc)) {
+    const sw = doc.querySelector<HTMLButtonElement>(SEL.agent);
+    if (!sw) throw new PageError('UI_CHANGED', 'Could not switch Flow Agent off.');
+    sw.click();
+    if (!await waitFor(env, () => !agentModeOn(doc), 2000)) throw new PageError('UI_CHANGED', 'Could not switch Flow Agent off.');
+    editor = findEditor(doc) ?? editor;           // Flow swaps the prompt box when the mode changes
   }
 
   scrollResultsToTop(doc);
@@ -188,24 +304,146 @@ export async function prepare(env: PageEnv, req: { prompt: string; modelLabel: s
     throw new PageError('UI_CHANGED', 'Flow did not accept the prompt text.');
   }
   const preparedAt = env.now();
-  env.memory.set({ prompt: want, at: preparedAt, toasts: toastTexts(doc) });
-  showReady(doc, req.jobLabel);
+  const inflight = activeInflight(env, mine);
+  env.memory.set({
+    prompt: want, at: preparedAt, toasts: toastTexts(doc), label: req.jobLabel,
+    ...(req.mode === 'enter' ? { mode: 'enter' as const } : {}), ...(inflight ? { inflight } : {}),
+  });
+  if (req.mode === 'enter') { editor.focus(); caretToEnd(doc, editor); }
+  refreshHint(env);
   return { project, before, preparedAt };
 }
 
-/** Called by the content script for the user's own (trusted) Generate click or Enter key. */
-export function recordUserSubmit(env: PageEnv): boolean {
+/**
+ * What to do with the user's own (trusted) Generate click or Enter key in the prompt box:
+ *  - `allow`: it submits our prepared prompt; recorded as the press for it.
+ *  - `ignore`: not about our prompt (the box holds other text, or nothing is prepared); Flow handles it as usual.
+ *  - `duplicate`: our prompt was already submitted (or the key is auto-repeating): BLOCK, so it is not generated twice.
+ *  - `busy`: an earlier prompt of ours is still generating: BLOCK (one generation at a time).
+ *  - `not_ready`: Flow's Generate is disabled or a dialog is open: BLOCK, so the press is not half-taken.
+ * Blocking means the content script calls preventDefault/stopImmediatePropagation; nothing is ever dispatched.
+ */
+export type SubmitVerdict = 'allow' | 'ignore' | 'duplicate' | 'busy' | 'not_ready';
+
+export function gateUserSubmit(env: PageEnv, o: { repeat?: boolean } = {}): SubmitVerdict {
+  const ag = agentGate(env, o);                       // a Flow Agent batch instruction in the box
+  if (ag !== undefined) { if (ag !== 'allow') refreshHint(env, ag === 'ignore' ? undefined : ag); return ag; }
   const mine = env.memory.get();
-  if (!mine || mine.clickedAt || editorText(env) !== normalizePrompt(mine.prompt)) return false;
-  env.memory.set({ ...mine, clickedAt: env.now() });
+  if (!mine || editorText(env) !== normalizePrompt(mine.prompt)) return 'ignore';
+  if (mine.clickedAt || o.repeat) { refreshHint(env, 'duplicate'); return 'duplicate'; }
+  if (activeInflight(env, mine)) { refreshHint(env, 'busy'); return 'busy'; }
+  const gen = env.doc.querySelector<HTMLButtonElement>(SEL.generate);
+  if (!gen || gen.disabled || blockingOverlay(env.doc)) { refreshHint(env, 'not_ready'); return 'not_ready'; }
+  const { inflight: _done, ...rest } = mine;
+  void _done;
+  env.memory.set({ ...rest, clickedAt: env.now() });
   hideReady(env.doc);
-  return true;
+  return 'allow';
+}
+
+/** Back-compat wrapper: true when the press was recorded for our prompt. */
+export function recordUserSubmit(env: PageEnv): boolean { return gateUserSubmit(env) === 'allow'; }
+
+/** Put the caret at the end of the prompt box, if it still holds our prepared, unsubmitted prompt. */
+export function focusPrompt(env: PageEnv): FocusReply {
+  const mine = env.memory.get();
+  const ed = findEditor(env.doc);
+  const ours = !!agentWaiting(env) || (!!mine && !mine.clickedAt && !!ed && text(ed) === normalizePrompt(mine.prompt));
+  if (!ours || !ed || blockingOverlay(env.doc)) return { focused: false };
+  ed.focus();
+  caretToEnd(env.doc, ed);
+  refreshHint(env);
+  return { focused: editorFocused(env.doc) };
+}
+
+function caretToEnd(doc: Document, ed: HTMLElement): void {
+  try {
+    const sel = doc.getSelection();
+    if (!sel) return;
+    sel.selectAllChildren(ed);
+    sel.collapseToEnd();
+  } catch { /* selection not available: focus alone is enough for Enter */ }
+}
+
+export function editorFocused(doc: Document): boolean {
+  const ed = findEditor(doc);
+  const a = doc.activeElement;
+  return !!ed && !!a && (a === ed || ed.contains(a));
+}
+
+/** The result of `want` was seen (done or failed): it no longer blocks the next prompt. */
+function settle(env: PageEnv, want: string): void {
+  const mine = env.memory.get();
+  if (!mine) return;
+  if (normalizePrompt(mine.prompt) === want && mine.clickedAt && !mine.settled) env.memory.set({ ...mine, settled: true });
+  else if (mine.inflight && normalizePrompt(mine.inflight.prompt) === want) { const { inflight: _x, ...rest } = mine; void _x; env.memory.set(rest); }
 }
 
 // ───────────── status ─────────────
 
-function promptOfRow(row: Element): string {
-  return text(row.querySelector('flow-expandable-prompt') ?? row.querySelector('flow-batch-info') ?? row);
+/** The prompt a result row shows, without icon ligatures (Flow puts a `keyboard_return` icon inside the prompt element). */
+export function promptOfRow(row: Element): string {
+  return labelOf(row.querySelector('flow-expandable-prompt') ?? row.querySelector('flow-batch-info') ?? row);
+}
+
+export const mediaIdOf = (e: Element): string => e.getAttribute('data-media-id') ?? '';
+const tileLoaded = (e: Element): boolean => loaded(e.tagName === 'IMG' ? e : e.querySelector('img'));
+
+export type MatchResult =
+  | { kind: 'done'; ids: string[] }
+  | { kind: 'generating' }
+  | { kind: 'failed'; message: string }
+  | { kind: 'none' };
+
+/**
+ * Find THIS job's result among the rows, one-to-one:
+ *  - a result this job already claimed is returned again (re-polls, retried downloads);
+ *  - otherwise the first row whose prompt matches and whose new results nobody claimed yet; once all its images are loaded the
+ *    job claims them (so a second job with the identical prompt gets a different row, never the same image);
+ *  - rows whose new results belong to another job are skipped; a job never claims a second result.
+ * `exact`: the row must show exactly `want` (Flow Agent mode: a rewritten prompt is never taken). Otherwise Flow's truncated
+ * display is accepted (prompts the extension typed itself).
+ * `submittedAt`: when the user's press was recorded; a matching row without any image then shows Flow's progress or error.
+ */
+export function matchResult(env: PageEnv, q: { want: string; before: string[]; claimant: string; exact?: boolean; submittedAt?: number }): MatchResult {
+  const doc = env.doc;
+  const before = new Set(q.before.map(mediaKey));
+  const matches = (p: string): boolean => (q.exact ? p === q.want : promptMatches(p, q.want));
+  // Newest first (page order), but a row showing exactly our prompt wins over a truncated one that merely starts the same.
+  const rows = [...doc.querySelectorAll(SEL.row)].map(row => ({ row, p: promptOfRow(row) })).filter(x => matches(x.p));
+  const exact = (p: string): number => (p === q.want || p.includes(q.want) ? 1 : 0);
+  rows.sort((a, b) => exact(b.p) - exact(a.p));
+
+  const claims = readClaims(env);
+  const owner = (id: string): string | undefined => claims[mediaKey(id)]?.c;
+  // 1) what this job already holds
+  const held = rows.flatMap(({ row }) => [...row.querySelectorAll(SEL.media)].filter(e => owner(mediaIdOf(e)) === q.claimant));
+  if (held.length) return { kind: 'done', ids: held.map(mediaIdOf) };
+  if (Object.values(claims).some(v => v.c === q.claimant)) {
+    // We hold a result that is not rendered right now (virtualised list): report it from memory, never take another one.
+    const ids = Object.entries(claims).filter(([, v]) => v.c === q.claimant).map(([k]) => k);
+    const full = [...doc.querySelectorAll(SEL.media)].map(mediaIdOf).filter(id => ids.includes(mediaKey(id)));
+    if (full.length) return { kind: 'done', ids: full };
+    return { kind: 'generating' };
+  }
+  // 2) a new, unclaimed result
+  for (const { row, p } of rows) {
+    const fresh = [...row.querySelectorAll(SEL.media)].filter(e => !before.has(mediaKey(mediaIdOf(e))));
+    const free = fresh.filter(e => owner(mediaIdOf(e)) === undefined);
+    if (fresh.length && !free.length) continue;                    // another job's result
+    if (free.length) {
+      if (!free.every(tileLoaded)) return { kind: 'generating' };
+      const ids = free.map(mediaIdOf);
+      if (!claim(env, q.claimant, ids)) continue;
+      return { kind: 'done', ids };
+    }
+    if (q.submittedAt !== undefined && row.querySelector(SEL.media) === null) {
+      const t = text(row);
+      if (FAILURE_TEXT.test(t.replace(p, ''))) return { kind: 'failed', message: t };
+      return { kind: 'generating' };
+    }
+  }
+  return { kind: 'none' };
 }
 
 /** Flow truncates long prompts with an ellipsis; compare on the visible part. */
@@ -221,11 +459,20 @@ function loaded(img: Element | null): boolean {
   return !!i && i.tagName === 'IMG' && i.complete !== false && (i.naturalWidth ?? 1) > 0 && !!i.getAttribute('src');
 }
 
-function toastTexts(doc: Document): string[] { return [...doc.querySelectorAll(SEL.toasts)].map(text).filter(Boolean); }
+export function toastTexts(doc: Document): string[] { return [...doc.querySelectorAll(SEL.toasts)].map(text).filter(Boolean); }
 
 const failed = (message: string): StatusReply => ({ state: 'failed', message: message.slice(0, 160), kind: classifyFailure(message) });
 
-export function status(env: PageEnv, req: { prompt: string; before: string[]; preparedAt: number }): StatusReply {
+/** `claimant`: the job's identity for one-to-one matching; older references without one use `prompt|preparedAt`. */
+export interface StatusReq { prompt: string; before: string[]; preparedAt: number; claimant?: string }
+
+export function status(env: PageEnv, req: StatusReq): StatusReply {
+  const r = statusOf(env, req);
+  if (r.state === 'done' || r.state === 'failed') settle(env, normalizePrompt(req.prompt));
+  return r;
+}
+
+function statusOf(env: PageEnv, req: StatusReq): StatusReply {
   const doc = env.doc;
   scrollResultsToTop(doc);
   const want = normalizePrompt(req.prompt);
@@ -238,27 +485,25 @@ export function status(env: PageEnv, req: { prompt: string; before: string[]; pr
   const submitted = clicked !== undefined || editorText(env) !== want;
 
   if (submitted) {
-    // Newest first (page order), but a row showing exactly our prompt wins over a truncated one that merely starts the same.
-    const rows = [...doc.querySelectorAll(SEL.row)].map(row => ({ row, p: promptOfRow(row) })).filter(x => promptMatches(x.p, want));
-    const exact = (p: string): number => (p === want || p.includes(want) ? 1 : 0);
-    rows.sort((a, b) => exact(b.p) - exact(a.p));
-    for (const { row, p } of rows) {
-      const fresh = [...row.querySelectorAll(SEL.media)].filter(e => !before.has(mediaKey(e.getAttribute('data-media-id') ?? '')));
-      if (fresh.length) {
-        const ids = fresh.map(e => e.getAttribute('data-media-id') ?? '');
-        return fresh.every(e => loaded(e.tagName === 'IMG' ? e : e.querySelector('img'))) ? { state: 'done', mediaIds: ids } : { state: 'generating', ...(clicked ? { since: clicked } : {}) };
-      }
-      if (clicked && row.querySelector(SEL.media) === null) {
-        const t = text(row);
-        if (FAILURE_TEXT.test(t.replace(p, ''))) return failed(t);
-        return { state: 'generating', since: clicked };
-      }
-    }
+    const claimant = req.claimant ?? `${want}|${req.preparedAt}`;
+    const m = matchResult(env, { want, before: [...before], claimant, ...(clicked !== undefined ? { submittedAt: clicked } : {}) });
+    if (m.kind === 'done') return { state: 'done', mediaIds: m.ids };
+    if (m.kind === 'failed') return failed(m.message);
+    if (m.kind === 'generating') return { state: 'generating', ...(clicked ? { since: clicked } : {}) };
   }
   if (clicked) {
     const old = new Set(mine?.toasts ?? []);
     const toast = toastTexts(doc).find(t => FAILURE_TEXT.test(t) && !old.has(t));
     if (toast && env.now() - clicked > 1500) return failed(toast);
+    // Flow empties the box when it takes a prompt. Still our text, no row for it and no error after a while ⇒ the press was
+    // not taken (e.g. Enter while Flow was busy): the prompt waits for the user again. Nothing was generated, so no duplicate.
+    if (mine && editorText(env) === want && env.now() - clicked > UNCONFIRMED_PRESS_MS) {
+      const { clickedAt: _c, ...rest } = mine;
+      void _c;
+      env.memory.set(rest);
+      refreshHint(env);
+      return { state: 'waiting_user' };
+    }
     return { state: 'generating', since: clicked };
   }
   if (editorText(env) === want) return { state: 'waiting_user' };
@@ -343,25 +588,80 @@ export function preview(env: PageEnv, mediaId: string): Promise<BytesReply> {
 
 // ───────────── the "your turn" hint ─────────────
 
-const HINT_ID = 'fbq-ready-hint';
+export const HINT_ID = 'fbq-ready-hint';
+export type HintNotice = 'duplicate' | 'busy' | 'not_ready';
 
-function showReady(doc: Document, jobLabel: string): void {
-  doc.querySelector(SEL.generate)?.setAttribute('data-fbq-ready', '1');
-  if (!doc.getElementById('fbq-style')) {
-    const st = doc.createElement('style');
-    st.id = 'fbq-style';
-    st.textContent = `button[data-fbq-ready]{outline:3px solid #22c55e!important;outline-offset:3px;border-radius:50%}
-#${HINT_ID}{position:fixed;left:50%;bottom:84px;transform:translateX(-50%);z-index:2147483646;background:#14532d;color:#fff;
-font:600 13px/1.3 system-ui,sans-serif;padding:8px 14px;border-radius:10px;box-shadow:0 4px 16px #0006;pointer-events:none}`;
-    doc.head.appendChild(st);
+/** The hint text for the current state (exported for tests). */
+export function hintText(label: string, mode: SubmitMode, focused: boolean, notice?: HintNotice, agent = false): string {
+  if (notice === 'busy') return `Flow Batch Queue: wait, the previous image is still generating. ${label} is next.`;
+  if (notice === 'duplicate') return `Flow Batch Queue: ${label} was already sent to Flow.`;
+  if (notice === 'not_ready') return `Flow Batch Queue: Flow is not ready yet (close any dialog), then press ${mode === 'enter' ? 'Enter' : 'Generate'} again.`;
+  if (mode !== 'enter') return `Flow Batch Queue: ${label} is ready. Press Generate.`;
+  if (agent) {
+    return focused
+      ? `Flow Batch Queue: ${label} is ready. Press Enter ⏎ (or the send arrow) to send it to Flow Agent.`
+      : `Flow Batch Queue: ${label} is ready. Click here (or the Agent box), then press Enter ⏎ to send it.`;
   }
-  let hint = doc.getElementById(HINT_ID);
-  if (!hint) { hint = doc.createElement('div'); hint.id = HINT_ID; hint.setAttribute('role', 'status'); doc.body.appendChild(hint); }
-  hint.textContent = `Flow Batch Queue: ${jobLabel} is ready. Press Generate.`;
+  return focused
+    ? `Flow Batch Queue: ${label} is ready. Press Enter ⏎ to generate.`
+    : `Flow Batch Queue: ${label} is ready. Click here (or the prompt box), then press Enter ⏎.`;
 }
 
-function hideReady(doc: Document): void {
+/** Show, update or remove the "your turn" hint from what the page holds now. A notice stays until the next refresh. */
+export function refreshHint(env: PageEnv, notice?: HintNotice): void {
+  const doc = env.doc;
+  const ag = agentWaiting(env);
+  const mine = env.memory.get();
+  let label: string; let mode: SubmitMode; let waiting: boolean; let agent = false;
+  if (ag) { label = agentLabel(ag); mode = 'enter'; waiting = true; agent = true; }
+  else if (!mine && notice) { label = 'This Flow Agent batch'; mode = 'enter'; waiting = false; agent = true; }
+  else {
+    waiting = !!mine && !mine.clickedAt && editorText(env) === normalizePrompt(mine.prompt);
+    if (!mine || (!waiting && notice !== 'duplicate')) { hideReady(doc); return; }
+    mode = mine.mode ?? 'click';
+    label = mine.label ?? 'the next prompt';
+  }
+  const focused = editorFocused(doc);
+  ensureStyle(doc);
+  const gen = doc.querySelector(SEL.generate);
+  const box = findEditor(doc)?.closest('flow-rich-text-editor') ?? findEditor(doc);
+  if (waiting) gen?.setAttribute('data-fbq-ready', '1'); else gen?.removeAttribute('data-fbq-ready');
+  if (waiting && mode === 'enter') box?.setAttribute('data-fbq-box', focused ? 'focus' : 'blur'); else box?.removeAttribute('data-fbq-box');
+  let hint = doc.getElementById(HINT_ID);
+  if (!hint) {
+    hint = doc.createElement('div');
+    hint.id = HINT_ID;
+    hint.setAttribute('role', 'status');
+    hint.setAttribute('aria-live', 'polite');
+    hint.addEventListener('click', () => { focusPrompt(env); });
+    doc.body.appendChild(hint);
+  }
+  hint.dataset.mode = mode;
+  hint.dataset.state = notice ?? (mode === 'enter' && !focused ? 'blur' : 'ready');
+  hint.textContent = hintText(label, mode, focused, notice, agent);
+}
+
+function ensureStyle(doc: Document): void {
+  if (doc.getElementById('fbq-style')) return;
+  const st = doc.createElement('style');
+  st.id = 'fbq-style';
+  st.textContent = `button[data-fbq-ready]{outline:3px solid #22c55e!important;outline-offset:3px;border-radius:50%}
+[data-fbq-box]{outline:2px solid #22c55e!important;outline-offset:4px;border-radius:8px}
+[data-fbq-box="focus"]{animation:fbq-pulse 1.6s ease-in-out infinite}
+[data-fbq-box="blur"]{outline-color:#f59e0b!important}
+@keyframes fbq-pulse{50%{outline-color:#86efac}}
+@media (prefers-reduced-motion:reduce){[data-fbq-box="focus"]{animation:none}}
+#${HINT_ID}{position:fixed;left:50%;bottom:84px;transform:translateX(-50%);z-index:2147483646;background:#14532d;color:#fff;
+font:600 13px/1.3 system-ui,sans-serif;padding:8px 14px;border-radius:10px;box-shadow:0 4px 16px #0006;pointer-events:none}
+#${HINT_ID}[data-mode="enter"]{pointer-events:auto;cursor:pointer}
+#${HINT_ID}[data-state="blur"],#${HINT_ID}[data-state="not_ready"]{background:#78350f}
+#${HINT_ID}[data-state="busy"],#${HINT_ID}[data-state="duplicate"]{background:#1e3a8a}`;
+  doc.head.appendChild(st);
+}
+
+export function hideReady(doc: Document): void {
   doc.querySelector(SEL.generate)?.removeAttribute('data-fbq-ready');
+  doc.querySelector('[data-fbq-box]')?.removeAttribute('data-fbq-box');
   doc.getElementById(HINT_ID)?.remove();
 }
 
@@ -372,11 +672,15 @@ export async function handle(env: PageEnv, req: CsRequest): Promise<CsReply> {
     switch (req.op) {
       case 'ping': return { ok: true, data: ping(env) };
       case 'prepare': return { ok: true, data: await prepare(env, req) };
+      case 'focus': return { ok: true, data: focusPrompt(env) };
       case 'status': return { ok: true, data: status(env, req) };
       case 'clear': return { ok: true, data: clear(env, req.prompt) };
       case 'download': return { ok: true, data: download(env, req.mediaId) };
       case 'fetchBlob': return { ok: true, data: await fetchBlob(env, req.url, req.mediaId) };
       case 'preview': return { ok: true, data: await preview(env, req.mediaId) };
+      case 'agentEnqueue': return { ok: true, data: await serialized(env, () => agentEnqueue(env, req)) };
+      case 'agentStatus': return { ok: true, data: await serialized(env, () => agentStatus(env, req)) };
+      case 'agentCancel': return { ok: true, data: await serialized(env, () => agentCancel(env, req)) };
     }
   } catch (e) {
     if (e instanceof PageError) return { ok: false, code: e.code, message: e.message };

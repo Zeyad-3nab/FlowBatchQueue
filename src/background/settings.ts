@@ -1,6 +1,7 @@
 /** Settings (data-model Settings, TD-04: chrome.storage.local). Normalisation is defensive: unknown/missing fields get defaults. */
 import type { BatchConfig, SchedulingPolicy, Settings } from '../core/types';
 import { applyPreset, defaultBatchConfig, type SpeedPreset } from '../core/engine/defaults';
+import { agentBatchSizeOf } from '../adapters/flow-assist/shared';
 
 export const SETTINGS_SCHEMA_VERSION = 1;
 export const GiB = 1024 * 1024 * 1024;
@@ -44,11 +45,15 @@ export function normalizeSettings(raw: unknown): Settings {
  * Google Flow assisted batches: one prompt box ⇒ one job at a time; the user presses Generate, so a job may wait a while
  * (30 min before it times out and its prompt is cleared); a poll may include collecting the downloaded file (60 s).
  */
-export function flowScheduling(s: SchedulingPolicy): SchedulingPolicy {
-  return {
+export function flowScheduling(s: SchedulingPolicy, adapterOptions: Record<string, unknown> = {}): SchedulingPolicy {
+  const base: SchedulingPolicy = {
     ...s, maxConcurrent: 1, minStaggerMs: 300, pollIntervalMs: 1000, minPollIntervalMs: 1000,
     callTimeoutMs: 60_000, leaseTtlMs: 130_000, jobTimeoutMs: 30 * 60_000,
   };
+  // Flow Agent batches: a whole batch of jobs is in flight at once (collected on the page, sent by the user with one press).
+  // A job may wait for its batch to fill, for the user, and for one retry in the next batch: 60 min.
+  if (adapterOptions.submitMode === 'agent') return { ...base, maxConcurrent: agentBatchSizeOf(adapterOptions), jobTimeoutMs: 60 * 60_000 };
+  return base;
 }
 
 /** Batch config = settings defaults ⊕ the request's overrides, with the speed preset applied to scheduling. */

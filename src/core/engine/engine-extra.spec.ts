@@ -129,11 +129,13 @@ describe('AT-CFG-04 mock adapter only; no network client in the source tree', ()
     expect(hits).toEqual([]);
   });
 
-  it('the Flow page code never clicks Generate (the user does)', () => {
-    const src = readFileSync(join(root, 'adapters', 'flow-assist', 'page.ts'), 'utf8');
-    expect(src).not.toMatch(/SEL\.generate\)?[^;\n]*\.click\(/);
-    expect(src).not.toMatch(/Start generation"\][^;\n]*\.click\(/);
-    expect(src).not.toMatch(/dispatchEvent\(/);
+  it('the Flow page code never clicks Generate / the Agent send arrow, and never synthesises key or mouse events (the user does)', () => {
+    for (const f of ['page.ts', 'agent.ts', 'content.ts']) {
+      const src = readFileSync(join(root, 'adapters', 'flow-assist', f), 'utf8');
+      expect(src, f).not.toMatch(/SEL\.generate\)?[^;\n]*\.click\(/);
+      expect(src, f).not.toMatch(/Start generation"\][^;\n]*\.click\(/);
+      expect(src, f).not.toMatch(/dispatchEvent\(|new (Keyboard|Mouse|Pointer|Input)Event\(/);
+    }
   });
 
   it('src/core imports nothing from adapters, ports, or the test tree (layering)', () => {

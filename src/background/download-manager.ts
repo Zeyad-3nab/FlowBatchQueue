@@ -105,9 +105,15 @@ export class DownloadManager implements DownloadDriver {
 
   async nextDueAt(): Promise<number | undefined> {
     let at: number | undefined;
-    for (const t of await this.d.store.nonTerminalTasks()) {
+    const tasks = await this.d.store.nonTerminalTasks();
+    // A ready task that cannot start because MAX_PARALLEL downloads are running is not due "now": waking at once would tick
+    // again and again at the same instant (a busy loop once more than MAX_PARALLEL results are ready together, e.g. a Flow
+    // Agent batch). A finishing download kicks a tick through onChanged; the reconcile interval is the fallback.
+    const full = tasks.filter(t => t.status === 'downloading').length >= MAX_PARALLEL;
+    for (const t of tasks) {
       const due = t.status === 'downloading' ? this.now + RECONCILE_EVERY_MS
         : t.status === 'ready' && t.needsUserAction ? undefined
+        : t.status === 'ready' && full && !(t.pendingUrl && t.chromeDownloadId === undefined) ? Math.max(this.now + RECONCILE_EVERY_MS, t.notBefore)
         : Math.max(this.now, t.notBefore);
       if (due !== undefined && (at === undefined || due < at)) at = due;
     }

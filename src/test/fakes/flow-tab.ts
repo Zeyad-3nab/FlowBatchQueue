@@ -40,6 +40,12 @@ export class FakeFlowTab implements FlowBridge {
   generations: { prompt: string; model: string; aspect: string; at: number }[] = [];
   /** Times a prepared prompt of ANOTHER job, still waiting for the user, was replaced (must stay 0: one job at a time). */
   overwrittenWaiting = 0;
+  /** Single-keystroke mode: times the tab was brought to the front / the prompt box focused, and modes asked for. */
+  focusTabCalls = 0;
+  focusCalls = 0;
+  modes: (string | undefined)[] = [];
+  /** Generations started while an earlier one was still running (must stay 0). */
+  overlapping = 0;
   private seq = 0;
 
   constructor(private readonly now: () => number) {}
@@ -50,6 +56,7 @@ export class FakeFlowTab implements FlowBridge {
     const m = this.mine;
     if (m && !m.clickedAt && this.userClickAfterMs !== false && this.box === m.prompt && t >= m.at + this.userClickAfterMs) {
       m.clickedAt = m.at + this.userClickAfterMs;
+      if (this.rows.some(r => !r.failed && r.readyAt > m.at + (this.userClickAfterMs as number))) this.overlapping++;
       const id = `${(++this.seq).toString(16).padStart(8, '0')}-feed-4000-8000-${String(this.seq).padStart(12, '0')}`;
       const row: Row = { id, prompt: m.prompt, model: this.settings.model, aspect: this.settings.aspect, readyAt: m.clickedAt + this.generationMs };
       if (this.failNext) { row.failed = this.failNext; this.failNext = undefined; }
@@ -61,6 +68,8 @@ export class FakeFlowTab implements FlowBridge {
 
   /** The page was reloaded: the prompt box is empty again, per-tab memory survives (sessionStorage). */
   reload(): void { this.sync(); this.box = ''; }
+
+  async focusTab(tabId: number): Promise<void> { void tabId; this.focusTabCalls++; }
 
   async findTab(project?: string): Promise<FlowTab | undefined> {
     if (!this.open || (project && project !== this.project)) return undefined;
@@ -86,6 +95,7 @@ export class FakeFlowTab implements FlowBridge {
           if (!leftover) return { ok: false, code: 'BUSY', message: 'prompt box in use' };
           this.overwrittenWaiting++;
         }
+        this.modes.push(req.mode);
         this.settings = { model: req.modelLabel, aspect: req.aspect, count: 'x1' };
         const before = this.rows.map(r => r.id);
         this.box = want;
@@ -117,11 +127,16 @@ export class FakeFlowTab implements FlowBridge {
         this.downloads++;
         return ok({ clicked: true });
       }
+      case 'focus':
+        this.focusCalls++;
+        return ok({ focused: !!this.mine && !this.mine.clickedAt && this.box === this.mine.prompt });
       case 'preview':
         if (this.previewFails) return { ok: false, code: 'NOT_FOUND', message: 'no preview' };
         return ok<BytesReply>({ base64: WEBP_B64, mime: 'image/webp' });
       case 'fetchBlob':
         return { ok: false, code: 'REFUSED', message: 'not used by the fake' };
+      default:
+        return { ok: false, code: 'REFUSED', message: `${req.op} is not modelled by FakeFlowTab (Flow Agent batches: see flow-agent-page.ts)` };
     }
   }
 

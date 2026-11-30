@@ -1,9 +1,14 @@
 /**
  * Content script for https://flow.google.com/* (isolated world). Answers the service worker's requests with page.ts, and
- * notices when the USER presses Generate (or Enter) for the prompt the extension prepared. It only observes that click;
+ * notices when the USER presses Generate (or Enter) for the prompt the extension prepared, and blocks a duplicate or premature
+ * press (one generation at a time). It only observes or blocks genuine input;
  * it never synthesises it.
  */
-import { handle, recordUserSubmit, SEL, findEditor, type PageEnv, type Prepared } from './page';
+import { handle, gateUserSubmit, focusPrompt, refreshHint, editorFocused, SEL, findEditor, type PageEnv, type Prepared } from './page';
+import { agentWaiting } from './agent';
+
+/** Enter mode or a Flow Agent batch waiting to be sent: the prompt box should hold the caret. */
+const wantsFocus = (): boolean => env.memory.get()?.mode === 'enter' || agentWaiting(env) !== undefined;
 import { FLOW_MESSAGE, type FlowEnvelope } from './shared';
 
 const KEY = 'fbq.prepared';
@@ -26,6 +31,10 @@ const env: PageEnv = {
     return { buf: await blob.arrayBuffer(), type: blob.type };
   },
   imageHash,
+  kv: {
+    get: key => { try { const v = sessionStorage.getItem(`fbq.${key}`); return v ? JSON.parse(v) : undefined; } catch { return undefined; } },
+    set: (key, value) => { try { if (value === undefined) sessionStorage.removeItem(`fbq.${key}`); else sessionStorage.setItem(`fbq.${key}`, JSON.stringify(value)); } catch { /* storage blocked or full */ } },
+  },
 };
 
 /** dHash: 9×8 grayscale thumbnail, one bit per "left pixel brighter than right". Robust to JPEG/WebP recompression and scaling. */
@@ -51,18 +60,46 @@ async function imageHash(buf: ArrayBuffer, type: string): Promise<string | undef
   }
 }
 
-// Capture phase: we see the user's click before Flow clears the prompt box.
+// A notice ("already sent", "still generating") is shown for a moment, then the hint returns to its normal state.
+let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+function blockPress(ev: Event): void {
+  ev.preventDefault();
+  ev.stopImmediatePropagation();
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => refreshHint(env), 3000);
+}
+
+// Capture phase on the document: we see the user's press before Flow's own handlers (and before Flow clears the box), so a
+// duplicate or premature press can be stopped. Only genuine (isTrusted) input is considered; nothing is ever dispatched.
 document.addEventListener('click', ev => {
   if (!ev.isTrusted) return;
   const t = ev.target instanceof Element ? ev.target.closest(SEL.generate) : null;
-  if (t && !(t as HTMLButtonElement).disabled) recordUserSubmit(env);
+  if (!t || (t as HTMLButtonElement).disabled) return;
+  const v = gateUserSubmit(env);
+  if (v !== 'allow' && v !== 'ignore') blockPress(ev);
 }, true);
 
+// Flow's prompt box: plain Enter = submit (like Generate), Shift+Enter = line break. Ctrl/Alt/Meta+Enter are not submit.
 document.addEventListener('keydown', ev => {
-  if (!ev.isTrusted || ev.key !== 'Enter' || ev.shiftKey || ev.isComposing) return;
+  if (!ev.isTrusted || ev.key !== 'Enter' || ev.shiftKey || ev.ctrlKey || ev.altKey || ev.metaKey || ev.isComposing) return;
   const ed = findEditor(document);
-  if (ed && ev.target instanceof Node && ed.contains(ev.target)) recordUserSubmit(env);
+  if (!ed || !(ev.target instanceof Node) || !ed.contains(ev.target)) return;
+  const v = gateUserSubmit(env, { repeat: ev.repeat });
+  if (v !== 'allow' && v !== 'ignore') blockPress(ev);
 }, true);
+
+// Focus loss: the hint shows whether Enter will reach the prompt box. Coming back to the tab puts the caret back in it, unless
+// the user is in another field of the page.
+const refocusIfIdle = (): void => {
+  if (document.visibilityState !== 'visible' || !wantsFocus()) return;
+  const a = document.activeElement;
+  if (!a || a === document.body || a === document.documentElement || editorFocused(document)) focusPrompt(env);
+  else refreshHint(env);
+};
+document.addEventListener('visibilitychange', refocusIfIdle);
+window.addEventListener('focus', refocusIfIdle);
+document.addEventListener('focusin', () => { if (wantsFocus()) refreshHint(env); }, true);
+document.addEventListener('focusout', () => { setTimeout(() => { if (wantsFocus()) refreshHint(env); }, 0); }, true);
 
 chrome.runtime.onMessage.addListener((m: unknown, _sender, reply: (r: unknown) => void) => {
   if (typeof m !== 'object' || m === null || (m as { type?: string }).type !== FLOW_MESSAGE) return false;

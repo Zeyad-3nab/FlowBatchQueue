@@ -27,12 +27,93 @@ So the extension does everything except the Generate press: **one click per prom
    - writes the prompt into the prompt box, outlines Generate in green and shows "Flow Batch Queue: prompt N is ready.
      Press Generate.";
    - records which results already exist.
-4. **You press Generate** (or Enter in the prompt box).
+4. **You press Enter** (single-keystroke mode, below) or **Generate** (fallback mode).
 5. The extension sees the new result row for that prompt, presses that row's Download button, reads the original file from
    Flow's own download, cancels Flow's copy, and saves the file through the queue's Download Manager as
    `Downloads\FlowBatch\Images\batch_…\001.jpg` (your naming setting). Thumbnails, history, ZIP export and restore work as
    for any batch.
 6. The next prompt is prepared. Jobs run **one at a time** (one prompt box).
+
+### Single-keystroke mode ("Start each image with: Enter key (auto-focus)", the default)
+
+How Flow handles Enter (read from Flow's ProseMirror keymap on 2026-11-30): plain **Enter** in the prompt box emits the
+same `submit` as the Generate button; **Shift+Enter** inserts a line break; Ctrl/Alt/Meta+Enter are not bound to submit.
+
+- When a prompt is prepared, the extension makes the Flow tab the active tab, raises its window (Windows may only flash
+  the taskbar button if another app has focus), and puts the caret at the end of the prompt box.
+- The box pulses green and the hint says "prompt N is ready. Press Enter ⏎ to generate." If focus leaves the box, the
+  outline turns amber and the hint says "Click here (or the prompt box), then press Enter"; clicking the hint refocuses.
+  Coming back to the tab refocuses the box unless you are typing in another field.
+- **Your Enter press does the generating.** The extension never dispatches keys or clicks. It only watches genuine
+  (`isTrusted`) presses and **blocks** one, so Flow never sees it, when:
+  - the prompt was already sent (a second Enter, or a held key's auto-repeat);
+  - an earlier prompt of ours is still generating (for up to 3 min, e.g. from a second batch);
+  - Generate is disabled or a Flow dialog is open.
+  Presses about text you typed yourself are left alone.
+- If Flow did not take the press (the prompt is still in the box after 6 s, with no new row and no error), the job waits
+  for Enter again. Nothing was generated, so there is no duplicate.
+- **Fallback:** choose "Generate button" for the original workflow (no tab switching or focusing; press Generate).
+
+### Flow Agent batch mode ("Start each image with: Flow Agent batch (one Enter per batch)")
+
+Uses Flow's own, built-in **Flow Agent** (the "Flow Agent" switch in the prompt box). Validated live on 2026-11-30 with 5
+and 20 prompts: one Agent message produced exactly one image per prompt, each row showing the prompt word for word, with
+no confirmation asked ("Confirm before generating" left at Always), results in parallel and out of order, all downloadable
+as the original JPEG.
+
+**What you do: press Enter (or Flow's send arrow) once per batch.** Nothing else. The extension never sends the message.
+
+1. Each queued prompt is collected on the Flow page into the current batch ("Flow Agent batch 1: 7 of up to 20 prompts
+   collected"). Batch size: **Prompts per Agent batch** (5, 10, 20 (default), 30, 50).
+2. When the batch is full, or no prompt joined it for 3 s, and the previous batch is fully resolved, and the prompt box is
+   empty: the extension switches Flow Agent on, writes **one instruction** into the Agent box, brings the Flow tab forward
+   and puts the caret in it. The instruction lists every prompt word for word, numbered, and asks for exactly 1 image per
+   prompt with the batch's model and aspect ratio. Identical prompts are named ("Prompts 10 and 11 are intentionally
+   identical: generate one separate image for each of them."). Hint: "Flow Agent batch 1 (20 prompts) is ready. Press
+   Enter ⏎ (or the send arrow) to send it to Flow Agent."
+3. **You send it.** Your genuine press is recognised (`isTrusted` only); a second press, a held key, or a press while
+   Flow's send is disabled is blocked. If the instruction is still in the box 8 s later with no Agent activity, Flow did not
+   take it and the batch waits for you again.
+4. Every job then waits for **its own** result: a new row showing **exactly** its prompt, claimed by that job only. Progress:
+   "Flow Agent batch 1: 14/20 images received".
+5. Each claimed result goes through the normal path: Download button → original JPEG (preview check, preview fallback per
+   File quality) → Download Manager naming → history → ZIP.
+
+**Matching (all modes).** Results are claimed one-to-one in page memory: a result belongs to at most one job, a job takes
+at most one result, and a job re-polling gets the same result back. Identical prompts therefore get different rows, never
+the same image twice (the validation batch's two "yellow rubber duck" rows: 8ebf34a9 and 9e0b6f2a). A claim belongs to
+one submission: a restored or retried job is a new submission and never gets its earlier image back.
+
+**What the Agent says is only a hint.** "All 20 images have been generated" never completes a job. It starts the
+**missing-result timer**: a prompt without its row 3 min later (or 15 min after sending if no completion text was seen) is
+**missing** and goes into the next batch. Missing in 2 batches ⇒ the job fails ("Flow Agent made no image for this prompt
+in 2 batches"; CONTENT_POLICY when the Agent's reply reads like a refusal).
+
+**Rewritten prompts.** A row whose prompt is not exactly one of the batch's prompts is never saved under a job. It is
+counted and shown ("1 result matches no prompt (rewritten by the Agent?) and is not saved"); the affected prompt becomes
+missing and is retried.
+
+**Extra duplicates.** A second row for an already-claimed prompt is ignored.
+
+**Flow layouts.** Two live layouts are supported. On 2026-11-30 the prompt box had a "Flow Agent" switch. On 2026-12-01 Flow
+Agent is a chat panel on the right ("Open session history", "Agent settings") holding the only prompt box, with no switch.
+Agent mode is recognised when the prompt box sits in the same container as "Agent settings" (the switch's aria-pressed
+cannot be trusted). In the panel layout the batch is written into the Agent panel. If neither exists, the prompts wait with
+"Flow Agent is not available in the Flow tab. Open the Flow Agent panel…". In the panel layout the Enter / Generate modes
+stop with "Flow shows only the Flow Agent chat…" instead of typing a single prompt into the Agent.
+
+**Agent error replies.** On 2026-12-01 the Agent answered a batch with "Something went wrong. Please try again." A NEW error
+reply after the send (older ones in the chat history do not count) is detected. Results that did arrive are kept. The
+prompts still without a row get 20 s, then go into the next batch ("Flow Agent replied with an error in Flow Agent batch 1
+("Something went wrong. Please try again."); … Press Enter again when it is ready"). A second error for the same prompts
+fails them with the Agent's words. The extension does not know why the Agent failed; nothing is retried without your press.
+
+**Refusals.** A result row showing an error keeps the existing classification (policy ⇒ fails, quota ⇒ back to the queue
+and pause, rate ⇒ retried later). After the Agent finished, a new "out of credits" / "too many requests" message fails the
+prompts that still have no row with that classification.
+
+**Stop / cancel** before you send: the prompt is taken out of the instruction (the box is cleared when none is left).
+After sending, a prompt cannot be cancelled in Flow.
 
 ### Accuracy rules
 
@@ -81,7 +162,13 @@ content script on that origin. No `scripting`, `tabs`, `debugger`, `webRequest`,
   "Start generation", "Settings trigger", "Select model family", "Download"). A Flow redesign pauses or fails jobs with
   "Flow's page did not respond as expected" until the selectors are updated in `src/adapters/flow-assist/page.ts`.
 - A very long prompt is matched on the part Flow shows. Two queued prompts that share their first ~70 characters could be
-  confused if both are generating at once (they never are: one job at a time).
+  confused if both are generating at once (they never are: one job at a time). Flow Agent batches match exact text only.
+- Flow Agent batch mode, not yet validated live by the extension itself (the 5- and 20-prompt runs were done by hand
+  with the same instruction): how the Agent reacts to a refused prompt inside a batch, the daily limit on Agent queries,
+  and batches larger than 20. The Agent's chat is read through a loose selector and only as a hint; if Flow changes it,
+  missing results are detected by the 15-minute deadline instead of 3 minutes after completion.
+- Flow Agent batch mode needs the prompt box empty to write a batch; text you type there pauses the next batch until
+  cleared.
 - Failure detection is heuristic (error words in a result row or toast). If Flow shows an error the extension does not
   recognise, the job keeps waiting until its 30-minute timeout.
 

@@ -33,6 +33,12 @@ export class ChromeFlowBridge implements FlowBridge {
     return pick ? { tabId: pick.t.id, project: pick.project } : undefined;
   }
 
+  /** Single-keystroke mode: select the Flow tab and raise its window (no permission needed; the OS may only flash it). */
+  async focusTab(tabId: number): Promise<void> {
+    const tab = await chrome.tabs.update(tabId, { active: true });
+    if (tab?.windowId !== undefined) await chrome.windows.update(tab.windowId, { focused: true });
+  }
+
   async send(tabId: number, req: CsRequest, signal: AbortSignal): Promise<CsReply> {
     if (signal.aborted) throw new Error('aborted');
     const msg: FlowEnvelope = { type: FLOW_MESSAGE, req };

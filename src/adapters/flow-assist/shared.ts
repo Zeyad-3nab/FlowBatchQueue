@@ -33,18 +33,90 @@ export const normalizePrompt = (s: string): string => s.replace(/\s+/g, ' ').tri
 
 export type CsRequest =
   | { op: 'ping' }
-  | { op: 'prepare'; prompt: string; modelLabel: string; aspect: string; jobLabel: string }
-  | { op: 'status'; prompt: string; before: string[]; preparedAt: number }
+  /** `mode: 'enter'`: single-keystroke workflow (the user presses Enter in the focused prompt box). Absent = press Generate. */
+  | { op: 'prepare'; prompt: string; modelLabel: string; aspect: string; jobLabel: string; mode?: SubmitMode }
+  /** Put the caret in the prompt box that holds our prepared, unsubmitted prompt (after the tab was brought to the front). */
+  | { op: 'focus' }
+  /** `claimant`: the job's identity, so one result is never given to two jobs (identical prompts). */
+  | { op: 'status'; prompt: string; before: string[]; preparedAt: number; claimant?: string }
   | { op: 'clear'; prompt: string }
   | { op: 'download'; mediaId: string }
   /** `mediaId`: verify that the downloaded file is the same picture as that result's preview. */
   | { op: 'fetchBlob'; url: string; mediaId?: string }
-  | { op: 'preview'; mediaId: string };
+  | { op: 'preview'; mediaId: string }
+  /** Flow Agent batch mode: add this job's prompt to the open batch (nothing is sent; the user sends each batch). */
+  | { op: 'agentEnqueue'; job: string; prompt: string; model: string; aspect: string; size: number }
+  /** Flow Agent batch mode: this job's state (may also seal the open batch and write its instruction). */
+  | { op: 'agentStatus'; job: string }
+  /** Flow Agent batch mode: take this job out of a batch that was not sent yet. */
+  | { op: 'agentCancel'; job: string };
+
+/** How the user starts each generation: 'enter' = Enter in the auto-focused prompt box; 'click' = Flow's Generate button. */
+export type SubmitMode = 'enter' | 'click';
+/** adapterOptions.submitMode: the two single-prompt modes, or 'agent' = one Flow Agent instruction per batch of prompts. */
+export type FlowSubmitMode = SubmitMode | 'agent';
+
+// ───────────── Flow Agent batch mode ─────────────
+
+export const AGENT_BATCH_DEFAULT = 20;
+export const AGENT_BATCH_MAX = 50;
+/** A prompt is put into at most this many Flow Agent batches before its job fails. */
+export const AGENT_MAX_TRIES = 2;
+export const agentBatchSizeOf = (options: Record<string, unknown>): number => {
+  const n = Math.floor(Number(options.agentBatchSize));
+  return Number.isFinite(n) && n >= 1 ? Math.min(AGENT_BATCH_MAX, n) : AGENT_BATCH_DEFAULT;
+};
+
+/** Groups of 1-based positions whose prompts are identical (only groups of 2+). */
+export function repeatedGroups(prompts: readonly string[]): number[][] {
+  const by = new Map<string, number[]>();
+  prompts.forEach((p, i) => { const k = normalizePrompt(p); by.set(k, [...(by.get(k) ?? []), i + 1]); });
+  return [...by.values()].filter(g => g.length > 1);
+}
+
+const listWords = (ns: number[]): string => (ns.length === 2 ? `${ns[0]} and ${ns[1]}` : `${ns.slice(0, -1).join(', ')} and ${ns[ns.length - 1]}`);
+
+/**
+ * The one Flow Agent message for a batch (the wording validated live on 2026-11-30 with 5 and 20 prompts): every prompt word for
+ * word, numbered; exactly one image per prompt; the model and aspect ratio; repeated prompts called out so each gets its own image.
+ */
+export function agentInstruction(prompts: readonly string[], model: string, aspect: string): string {
+  const n = prompts.length;
+  const reps = repeatedGroups(prompts);
+  const repeat = reps.length
+    ? ` ${reps.map(g => `Prompts ${listWords(g)} are intentionally identical`).join('; ')}: generate one separate image for each of them.`
+    : '';
+  const head = `Generate exactly ${n} separate image${n === 1 ? '' : 's'}, one image for each numbered prompt below. `
+    + 'Use each prompt text exactly as written, word for word, without rewriting, shortening or expanding it. '
+    + `Use ${model}, aspect ratio ${aspect}, and exactly 1 output per prompt (${n} image${n === 1 ? '' : 's'} in total).${repeat} `
+    + 'Do not combine prompts and do not generate anything else.';
+  return [head, ...prompts.map((p, i) => `${i + 1}. ${normalizePrompt(p)}`)].join('\n');
+}
+
+/** Text compared without any whitespace (Flow's editor turns lines into paragraphs; textContent drops the line breaks). */
+export const squash = (s: string): string => s.replace(/\s+/g, '');
+
+/** One Flow Agent batch as the job's poll sees it. */
+export interface AgentBatchInfo { seq: number; count: number; size: number; received: number; unmatched: number; sent: boolean }
+export interface AgentEnqueueReply { project: string; at: number; batch: number; position: number }
+export type AgentStatusReply =
+  /** in the open batch, which is not sealed yet */
+  | { state: 'queued'; batch: AgentBatchInfo; note?: string }
+  /** the instruction is in Flow's Agent box; `sealedNow`: written by this call (bring the tab forward once) */
+  | { state: 'waiting_user'; batch: AgentBatchInfo; sealedNow?: boolean; note?: string }
+  | { state: 'generating'; batch: AgentBatchInfo; since: number }
+  | { state: 'done'; mediaIds: string[]; batch: AgentBatchInfo }
+  | { state: 'failed'; message: string; kind?: FailureKind; batch: AgentBatchInfo }
+  /** no result for this prompt by the deadline: `tries` batches so far (the adapter re-queues it or gives up) */
+  | { state: 'missing'; tries: number; agentText?: string; agentError?: boolean; batch: AgentBatchInfo }
+  /** the page has no record of this job (memory lost): it must be enqueued again */
+  | { state: 'lost' };
 
 export type PageErrorCode = 'NO_SESSION' | 'BUSY' | 'UI_CHANGED' | 'NOT_FOUND' | 'REFUSED';
 
 export interface PingReply { project?: string; ready: boolean; overlay?: string; busy?: boolean }
 export interface PrepareReply { project: string; before: string[]; preparedAt: number }
+export interface FocusReply { focused: boolean }
 export type StatusReply =
   | { state: 'waiting_user' }
   | { state: 'generating'; since?: number }
@@ -75,6 +147,13 @@ export interface FlowRef {
   v: 1; project: string; prompt: string; model: string; aspect: string; at: number; before: string[];
   /** 1 = save the original file only, never the preview. */
   o?: 1;
+  /** 1 = single-keystroke mode: bring the Flow tab forward and focus the prompt box; the user presses Enter. */
+  e?: 1;
+  /** The job's identity (its idempotency key): one-to-one result claims, and its place in a Flow Agent batch. */
+  j?: string;
+  /** 1 = Flow Agent batch mode; `z` = batch size. */
+  a?: 1;
+  z?: number;
 }
 
 /** Media ids are UUIDs; the first 8 characters are enough to tell results apart and keep the reference small. */

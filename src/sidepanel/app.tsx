@@ -11,7 +11,7 @@ import {
 } from './api';
 import { analyze, emptyReferenceSelection } from '../core/prompt/validate';
 import { demoCapabilities } from '../adapters/demo/demo-adapter';
-import { FLOW_ASPECTS, FLOW_MODELS } from '../adapters/flow-assist/shared';
+import { AGENT_BATCH_DEFAULT, FLOW_ASPECTS, FLOW_MODELS } from '../adapters/flow-assist/shared';
 import type { Batch, BatchId, Diagnostic, DownloadTask, HistoryRecord, Job, Settings } from '../core/types';
 import type { CommandArgs, CommandName, ConfigOverrides, Reply } from '../shared/protocol';
 import type { SpeedPreset } from '../core/engine/defaults';
@@ -150,11 +150,15 @@ interface Draft {
   stylePrefix: string; styleSuffix: string;
   /** Google Flow: 'original' = never save the WebP preview instead of the original file. */
   quality: 'best' | 'original';
+  /** Google Flow: 'enter' = bring the Flow tab forward with the caret in the prompt box (press Enter); 'button' = press Generate. */
+  submitKey: 'enter' | 'button' | 'agent';
+  /** Google Flow Agent batches: prompts per Agent instruction (one send press each). */
+  agentBatchSize: number;
 }
 
 const DRAFT_DEFAULTS: Draft = {
   text: '', kind: 'image', aspect: '1:1', variants: 1, speed: 'balanced', naming: 'seq', videoMode: 'text', duration: 8, generator: FLOW_MODELS[0]?.id ?? 'demo',
-  stylePrefix: '', styleSuffix: '', quality: 'best',
+  stylePrefix: '', styleSuffix: '', quality: 'best', submitKey: 'enter', agentBatchSize: AGENT_BATCH_DEFAULT,
 };
 
 /** Effective generation choices: videos only exist on the demo generator. */
@@ -176,6 +180,8 @@ function configOf(d: Draft): ConfigOverrides {
         ...(d.stylePrefix.trim() ? { stylePrefix: d.stylePrefix.trim() } : {}),
         ...(d.styleSuffix.trim() ? { styleSuffix: d.styleSuffix.trim() } : {}),
         ...(d.quality === 'original' ? { originalOnly: true } : {}),
+        ...(d.submitKey === 'enter' ? { submitMode: 'enter' } : {}),
+        ...(d.submitKey === 'agent' ? { submitMode: 'agent', agentBatchSize: d.agentBatchSize } : {}),
       },
     } : {}),
   };
@@ -603,6 +609,9 @@ export function App() {
           {e.flow && (
             <>
               <Chips label={t('compose.quality')} value={d.quality} options={(['best', 'original'] as const).map(q => [q, t(`compose.quality.${q}`)])} disabled={running} onChange={v => set('quality', v)} />
+              <Chips label={t('compose.submitKey')} value={d.submitKey} options={(['enter', 'button', 'agent'] as const).map(k => [k, t(`compose.submitKey.${k}`)])} disabled={running} onChange={v => set('submitKey', v)} />
+              {d.submitKey === 'agent' && <Chips label={t('compose.agentBatchSize')} value={d.agentBatchSize} options={([5, 10, 20, 30, 50] as const).map(n => [n, String(n)] as [number, string])} disabled={running} onChange={v => set('agentBatchSize', v)} />}
+              {d.submitKey === 'agent' && <p class="small muted">{t('compose.agentHint')}</p>}
               <label class="field"><span class="field-label">{t('compose.stylePrefix')}</span>
                 <input type="text" value={d.stylePrefix} placeholder={t('compose.stylePrefix.ph')} disabled={running} onInput={ev => set('stylePrefix', (ev.currentTarget as HTMLInputElement).value)} /></label>
               <label class="field"><span class="field-label">{t('compose.styleSuffix')}</span>
