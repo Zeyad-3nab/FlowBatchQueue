@@ -1,6 +1,6 @@
 /**
  * Flow page logic (runs in the content script in the user's Flow project tab). Everything here is ordinary DOM work on
- * Flow's visible interface, located by the selectors recorded in docs/g1-route-b-spike.md:
+ * Flow's visible interface, located through the detection layer in ./ui.ts (selectors recorded in docs/g1-route-b-spike.md):
  *  - fill the prompt box and pick settings (Flow accepts script input for these),
  *  - NEVER press Generate: the user does that (Flow ignores untrusted clicks on it and we do not work around it),
  *  - single-keystroke mode: put the caret in the prompt box so the user's own Enter starts the generation. Flow's ProseMirror
@@ -13,10 +13,16 @@
  */
 import {
   FLOW_ORIGIN, SAME_IMAGE_MAX_DISTANCE, classifyFailure, hashDistance, mediaKey, normalizePrompt, projectOfUrl, bytesToBase64, sniffMime,
-  type BytesReply, type CsReply, type CsRequest, type FocusReply, type PageErrorCode, type PingReply, type PrepareReply, type StatusReply,
+  type BytesReply, type CsReply, type CsRequest, type FocusReply, type PingReply, type PrepareReply, type StatusReply,
   type SubmitMode,
 } from './shared';
 import { agentCancel, agentEnqueue, agentGate, agentLabel, agentStatus, agentWaiting, serialized } from './agent';
+import {
+  PageError, agentSwitchOn, anyOf, containsResults, isMediaId, mediaElement, mediaIds, missingEssentials, missingMessage, query, queryAll,
+  requireEl, resultRows, rowOf,
+} from './ui';
+
+export { PageError } from './ui';
 
 /** A prompt the user submitted whose result has not been seen yet. */
 export interface Inflight { prompt: string; clickedAt: number }
@@ -110,28 +116,30 @@ export function releaseClaims(env: PageEnv, claimant: string): void {
   if (changed) writeClaims(env, c);
 }
 
+/**
+ * Selector lists (each matches ANY of its element's selectors), derived from ui.ts FLOW_UI. Kept for `closest()` checks
+ * (content.ts) and existing callers; lookups go through ui.ts so the fallbacks are tried in priority order.
+ */
 export const SEL = {
-  editor: '[role="textbox"][contenteditable="true"]',
-  generate: 'button[aria-label="Start generation"]',
-  settings: 'button[aria-label="Settings trigger"]',
-  model: 'button[aria-label="Select model family"]',
-  agent: 'button[aria-label="Flow Agent"]',
+  editor: anyOf('editor'),
+  generate: anyOf('generate'),
+  settings: anyOf('settings'),
+  model: anyOf('model'),
+  agent: anyOf('agentSwitch'),
   /** present only while the prompt box is in Flow Agent mode */
-  agentSettings: 'button[aria-label="Agent settings"]',
-  row: '.batch-container',
-  media: '[data-media-id]',
-  download: 'button[aria-label="Download"]',
-  dialogs: '[role="dialog"], [role="alertdialog"], mat-dialog-container',
-  toasts: 'mat-snack-bar-container, [role="alert"]',
+  agentSettings: anyOf('agentMarker'),
+  row: anyOf('row'),
+  media: anyOf('media'),
+  download: anyOf('download'),
+  dialogs: anyOf('dialogs'),
+  toasts: anyOf('toasts'),
 } as const;
 
-export class PageError extends Error {
-  constructor(readonly code: PageErrorCode, message: string) { super(message); }
-}
+/** How long `prepare` waits for the prompt box to render (a tab that is still loading) before reporting no session. */
+export const EDITOR_WAIT_MS = 2_000;
 
 /** Words of an error tile or toast. Stems, so "violates" and "policies" count (a bare \bviolat\b never matched them). */
 export const FAILURE_TEXT = /\b(failed|error|couldn.?t|could not|unable|violat\w*|polic(?:y|ies)|not allowed|try again)\b/i;
-const MEDIA_ID = /^[0-9a-z-]{8,64}$/i;
 
 const text = (el: Element | null | undefined): string => normalizePrompt(el?.textContent ?? '');
 
@@ -157,21 +165,22 @@ function visible(el: Element): boolean {
   return typeof cv === 'function' ? cv.call(el) : true;
 }
 
+/** The prompt box. With several candidates: the "What do you want to create?" box, then Flow's ProseMirror editor, then the first. */
 export function findEditor(doc: Document): HTMLElement | undefined {
-  const all = [...doc.querySelectorAll<HTMLElement>(SEL.editor)];
+  const all = queryAll(doc, 'editor');
   return all.find(e => /create/i.test(e.getAttribute('aria-label') ?? '')) ?? all.find(e => e.classList.contains('ProseMirror')) ?? all[0];
 }
 
 /** A dialog that is not our own settings panel (e.g. Flow's "what's new" modal, a sign-in or consent prompt). */
 export function blockingOverlay(doc: Document): string | undefined {
   for (const d of doc.querySelectorAll(SEL.dialogs)) {
-    if (!visible(d) || d.querySelector(SEL.model)) continue;
+    if (!visible(d) || query(d, 'model')) continue;
     return text(d).slice(0, 80) || 'a dialog';
   }
   return undefined;
 }
 
-const radios = (doc: Document): HTMLButtonElement[] => [...doc.querySelectorAll<HTMLButtonElement>('button[role="radio"]')].filter(visible);
+const radios = (doc: Document): HTMLButtonElement[] => queryAll<HTMLButtonElement>(doc, 'toggle').filter(visible);
 const radio = (doc: Document, label: string): HTMLButtonElement | undefined => radios(doc).find(b => labelOf(b) === label);
 const panelOpen = (doc: Document): boolean => radio(doc, 'x1') !== undefined;
 const checked = (b: Element | undefined): boolean => b?.getAttribute('aria-checked') === 'true';
@@ -184,7 +193,7 @@ export async function waitFor(env: PageEnv, cond: () => boolean, ms: number): Pr
 function editorText(env: PageEnv): string { return text(findEditor(env.doc)); }
 
 function scrollResultsToTop(doc: Document): void {
-  let el: Element | null = doc.querySelector(SEL.row);
+  let el: Element | null = resultRows(doc)[0] ?? null;
   while (el && el !== doc.body) {
     const h = el as HTMLElement;
     if (h.scrollHeight > h.clientHeight + 4 && h.scrollTop > 0) { h.scrollTop = 0; return; }
@@ -201,29 +210,32 @@ export function ping(env: PageEnv): PingReply {
   const cur = text(editor);
   const mine = env.memory.get();
   const busy = cur !== '' && !(mine && normalizePrompt(mine.prompt) === cur && !mine.clickedAt) && !agentWaiting(env);   // our own batch instruction is not "other text"
-  return { ...(project ? { project } : {}), ready: !!project && !!editor, ...(overlay ? { overlay } : {}), busy };
+  // On a project page, name the essential controls that cannot be found (a Flow layout change), so the pause says why.
+  const missing = project ? missingEssentials(env.doc) : [];
+  return { ...(project ? { project } : {}), ready: !!project && !!editor, ...(overlay ? { overlay } : {}), busy, ...(missing.length ? { missing } : {}) };
 }
 
 // ───────────── prepare: settings + prompt, then wait for the user ─────────────
 
 async function applySettings(env: PageEnv, modelLabel: string, aspect: string): Promise<void> {
   const doc = env.doc;
-  const trigger = doc.querySelector<HTMLButtonElement>(SEL.settings);
-  if (!trigger) throw new PageError('UI_CHANGED', 'Flow\'s settings button was not found.');
-  if (!panelOpen(doc)) { trigger.click(); if (!await waitFor(env, () => panelOpen(doc), 3000)) throw new PageError('UI_CHANGED', 'Flow\'s settings panel did not open.'); }
+  const trigger = requireEl<HTMLButtonElement>(doc, 'settings');
+  if (!panelOpen(doc)) {
+    trigger.click();
+    if (!await waitFor(env, () => panelOpen(doc), 3000)) throw new PageError('UI_CHANGED', 'Flow\'s settings panel did not open (no "x1" option appeared within 3 s).');
+  }
   for (const label of ['Image', aspect, 'x1']) {
     const b = radio(doc, label);
     if (!b) throw new PageError('UI_CHANGED', `Flow's settings have no "${label}" option.`);
     if (!checked(b)) { b.click(); await env.sleep(250); }
   }
-  const modelBtn = doc.querySelector<HTMLButtonElement>(SEL.model);
-  if (!modelBtn) throw new PageError('UI_CHANGED', 'Flow\'s model menu was not found.');
+  const modelBtn = requireEl<HTMLButtonElement>(doc, 'model', 'in the settings panel');
   // "Nano Banana 2.1" must not match "Nano Banana 2" or "Nano Banana 2 Lite": the name must end there.
   const nameRe = new RegExp(`${modelLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w.])`);
-  const modelIs = (): boolean => { const m = doc.querySelector(SEL.model); return !!m && nameRe.test(labelOf(m)); };
+  const modelIs = (): boolean => { const m = query(doc, 'model'); return !!m && nameRe.test(labelOf(m)); };
   if (!modelIs()) {
     modelBtn.click();
-    const item = () => [...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(m => nameRe.test(labelOf(m)));
+    const item = () => queryAll(doc, 'modelOption').find(m => nameRe.test(labelOf(m)));
     if (!await waitFor(env, () => !!item(), 3000)) throw new PageError('UI_CHANGED', `Flow does not offer the model "${modelLabel}".`);
     item()?.click();
     await waitFor(env, modelIs, 3000);
@@ -246,8 +258,8 @@ async function applySettings(env: PageEnv, modelLabel: string, aspect: string): 
 export function agentContainer(doc: Document): Element | undefined {
   const ed = findEditor(doc);
   for (let el = ed?.parentElement; el && el !== doc.body; el = el.parentElement) {
-    if (el.querySelector(SEL.row)) return undefined;
-    if (el.querySelector(SEL.agentSettings)) return el;
+    if (containsResults(el)) return undefined;
+    if (query(el, 'agentMarker')) return el;
   }
   return undefined;
 }
@@ -255,8 +267,8 @@ export function agentContainer(doc: Document): Element | undefined {
 /** Is the prompt box in Flow Agent mode? (see agentContainer) */
 export function agentModeOn(doc: Document): boolean {
   if (agentContainer(doc)) return true;
-  const a = doc.querySelector(SEL.agent);
-  return !!a && (a.getAttribute('aria-pressed') === 'true' || a.getAttribute('aria-checked') === 'true' || /spark_on/.test(a.textContent ?? ''));
+  const a = query(doc, 'agentSwitch');
+  return !!a && agentSwitchOn(a);
 }
 
 /** The submitted generation that should still block a new one, if any (own unsettled press, else the carried one). */
@@ -269,8 +281,11 @@ function activeInflight(env: PageEnv, mine: Prepared | undefined): Inflight | un
 export async function prepare(env: PageEnv, req: { prompt: string; modelLabel: string; aspect: string; jobLabel: string; mode?: SubmitMode }): Promise<PrepareReply> {
   const doc = env.doc;
   const project = projectOfUrl(env.href());
+  if (!project) throw new PageError('NO_SESSION', 'Open a Google Flow project (signed in) in this tab.');
+  // A tab that is still rendering (just opened or reloaded) gets a moment; after that the pause names what is missing.
+  if (!findEditor(doc)) await waitFor(env, () => !!findEditor(doc), EDITOR_WAIT_MS);
   let editor = findEditor(doc);
-  if (!project || !editor) throw new PageError('NO_SESSION', 'Open a Google Flow project (signed in) in this tab.');
+  if (!editor) throw new PageError('NO_SESSION', `${missingEssentials(doc)[0] ?? 'Flow\'s prompt box'} was not found in this Flow project tab. Reload the tab; if it stays missing, Flow's page may have changed.`);
   const overlay = blockingOverlay(doc);
   if (overlay) throw new PageError('NO_SESSION', `Close the dialog in Flow first ("${overlay}").`);
 
@@ -284,24 +299,23 @@ export async function prepare(env: PageEnv, req: { prompt: string; modelLabel: s
   }
 
   // Newer layout: the only prompt box is Flow Agent's chat; a prompt typed there would go to the Agent, not straight to Generate.
-  if (agentModeOn(doc) && !doc.querySelector(SEL.agent)) {
+  if (agentModeOn(doc) && !query(doc, 'agentSwitch')) {
     throw new PageError('NO_SESSION', 'Flow shows only the Flow Agent chat, so a single prompt cannot be generated directly. Choose "Flow Agent batch", or switch Flow back to its normal prompt box.');
   }
   await applySettings(env, req.modelLabel, req.aspect);
   if (agentModeOn(doc)) {
-    const sw = doc.querySelector<HTMLButtonElement>(SEL.agent);
-    if (!sw) throw new PageError('UI_CHANGED', 'Could not switch Flow Agent off.');
+    const sw = requireEl<HTMLButtonElement>(doc, 'agentSwitch', '(needed to switch Flow Agent off)');
     sw.click();
     if (!await waitFor(env, () => !agentModeOn(doc), 2000)) throw new PageError('UI_CHANGED', 'Could not switch Flow Agent off.');
     editor = findEditor(doc) ?? editor;           // Flow swaps the prompt box when the mode changes
   }
 
   scrollResultsToTop(doc);
-  const before = [...doc.querySelectorAll(SEL.media)].map(e => e.getAttribute('data-media-id') ?? '').filter(Boolean);
+  const before = mediaIds(doc);
   if (text(editor) !== want) { editor.focus(); env.insertText(editor, want); }
-  const gen = doc.querySelector<HTMLButtonElement>(SEL.generate);
-  if (!await waitFor(env, () => text(findEditor(doc)) === want && !!gen && !gen.disabled, 2000)) {
-    throw new PageError('UI_CHANGED', 'Flow did not accept the prompt text.');
+  const gen = requireEl<HTMLButtonElement>(doc, 'generate');      // read only: whether Flow enabled it for our text
+  if (!await waitFor(env, () => text(findEditor(doc)) === want && !gen.disabled, 2000)) {
+    throw new PageError('UI_CHANGED', 'Flow did not accept the prompt text (the text did not appear, or Generate stayed disabled).');
   }
   const preparedAt = env.now();
   const inflight = activeInflight(env, mine);
@@ -332,7 +346,7 @@ export function gateUserSubmit(env: PageEnv, o: { repeat?: boolean } = {}): Subm
   if (!mine || editorText(env) !== normalizePrompt(mine.prompt)) return 'ignore';
   if (mine.clickedAt || o.repeat) { refreshHint(env, 'duplicate'); return 'duplicate'; }
   if (activeInflight(env, mine)) { refreshHint(env, 'busy'); return 'busy'; }
-  const gen = env.doc.querySelector<HTMLButtonElement>(SEL.generate);
+  const gen = query<HTMLButtonElement>(env.doc, 'generate');
   if (!gen || gen.disabled || blockingOverlay(env.doc)) { refreshHint(env, 'not_ready'); return 'not_ready'; }
   const { inflight: _done, ...rest } = mine;
   void _done;
@@ -383,7 +397,7 @@ function settle(env: PageEnv, want: string): void {
 
 /** The prompt a result row shows, without icon ligatures (Flow puts a `keyboard_return` icon inside the prompt element). */
 export function promptOfRow(row: Element): string {
-  return labelOf(row.querySelector('flow-expandable-prompt') ?? row.querySelector('flow-batch-info') ?? row);
+  return labelOf(query(row, 'rowPrompt') ?? row);
 }
 
 export const mediaIdOf = (e: Element): string => e.getAttribute('data-media-id') ?? '';
@@ -410,7 +424,7 @@ export function matchResult(env: PageEnv, q: { want: string; before: string[]; c
   const before = new Set(q.before.map(mediaKey));
   const matches = (p: string): boolean => (q.exact ? p === q.want : promptMatches(p, q.want));
   // Newest first (page order), but a row showing exactly our prompt wins over a truncated one that merely starts the same.
-  const rows = [...doc.querySelectorAll(SEL.row)].map(row => ({ row, p: promptOfRow(row) })).filter(x => matches(x.p));
+  const rows = resultRows(doc).map(row => ({ row, p: promptOfRow(row) })).filter(x => matches(x.p));
   const exact = (p: string): number => (p === q.want || p.includes(q.want) ? 1 : 0);
   rows.sort((a, b) => exact(b.p) - exact(a.p));
 
@@ -526,16 +540,17 @@ export function clear(env: PageEnv, prompt: string): { cleared: true } {
 // ───────────── retrieval ─────────────
 
 function mediaEl(doc: Document, mediaId: string): Element {
-  if (!MEDIA_ID.test(mediaId)) throw new PageError('REFUSED', 'Invalid media id.');
-  const el = doc.querySelector(`[data-media-id="${mediaId}"]`);
+  if (!isMediaId(mediaId)) throw new PageError('REFUSED', 'Invalid media id.');
+  const el = mediaElement(doc, mediaId);
   if (!el) throw new PageError('NOT_FOUND', 'The result is not visible in the Flow tab. Scroll it into view and retry downloads.');
   return el;
 }
 
 export function download(env: PageEnv, mediaId: string): { clicked: true } {
   const el = mediaEl(env.doc, mediaId);
-  const btn = el.closest(SEL.row)?.querySelector<HTMLButtonElement>(SEL.download);
-  if (!btn) throw new PageError('UI_CHANGED', 'Flow\'s Download button was not found for this result.');
+  const row = rowOf(el);
+  if (!row) throw new PageError('UI_CHANGED', missingMessage('row', 'around this result'));
+  const btn = requireEl<HTMLButtonElement>(row, 'download', 'for this result');
   btn.click();
   return { clicked: true };
 }
@@ -570,8 +585,7 @@ async function readVerified(env: PageEnv, url: string, mediaId: string | undefin
 }
 
 function previewSrc(doc: Document, mediaId: string): string | undefined {
-  if (!MEDIA_ID.test(mediaId)) return undefined;
-  const el = doc.querySelector(`[data-media-id="${mediaId}"]`);
+  const el = mediaElement(doc, mediaId);
   const img = (el?.tagName === 'IMG' ? el : el?.querySelector('img')) as HTMLImageElement | null | undefined;
   const src = img?.getAttribute('src') ?? '';
   return src.startsWith(`${FLOW_ORIGIN}/`) ? src : undefined;
@@ -623,8 +637,8 @@ export function refreshHint(env: PageEnv, notice?: HintNotice): void {
   }
   const focused = editorFocused(doc);
   ensureStyle(doc);
-  const gen = doc.querySelector(SEL.generate);
-  const box = findEditor(doc)?.closest('flow-rich-text-editor') ?? findEditor(doc);
+  const gen = query(doc, 'generate');
+  const box = findEditor(doc)?.closest(anyOf('editorHost')) ?? findEditor(doc);
   if (waiting) gen?.setAttribute('data-fbq-ready', '1'); else gen?.removeAttribute('data-fbq-ready');
   if (waiting && mode === 'enter') box?.setAttribute('data-fbq-box', focused ? 'focus' : 'blur'); else box?.removeAttribute('data-fbq-box');
   let hint = doc.getElementById(HINT_ID);
@@ -660,7 +674,7 @@ font:600 13px/1.3 system-ui,sans-serif;padding:8px 14px;border-radius:10px;box-s
 }
 
 export function hideReady(doc: Document): void {
-  doc.querySelector(SEL.generate)?.removeAttribute('data-fbq-ready');
+  query(doc, 'generate')?.removeAttribute('data-fbq-ready');
   doc.querySelector('[data-fbq-box]')?.removeAttribute('data-fbq-box');
   doc.getElementById(HINT_ID)?.remove();
 }

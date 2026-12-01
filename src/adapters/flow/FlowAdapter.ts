@@ -70,4 +70,9 @@ export interface FlowAdapter {
   fetchAsset(output: { mediaRef: string; directUrl?: string }, ctx: CallContext): Promise<Blob>;
   cancel?(remoteRef: string, ctx: CallContext): Promise<void>;
   setDisplayName?(mediaRef: string, name: string, ctx: CallContext): Promise<void>;
+  /**
+   * Does a job for `model` need a signed-in session (recovery R6)? Only adapters that serve several backends (the router)
+   * implement it; otherwise `capabilities().needsSession` applies to every job.
+   */
+  needsSessionFor?(model: string): boolean;
 }

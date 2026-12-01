@@ -99,6 +99,9 @@ export class FlowAssistAdapter implements FlowAdapter {
   async connect(ctx: CallContext): Promise<SessionInfo> {
     const t = await this.tab(undefined);
     const p = await this.call<PingReply>(t.tabId, { op: 'ping' }, ctx);
+    if (!p.ready && p.project && p.missing?.length) {
+      throw err('NO_SESSION', `The Flow project is open, but ${p.missing.join(' and ')} could not be found. Reload the Flow tab; if this stays, Flow's page may have changed.`);
+    }
     if (!p.ready) throw err('NO_SESSION', 'The Flow tab is not showing a project. Open a project in Flow.');
     if (p.overlay) throw err('NO_SESSION', `Close the dialog in Flow ("${p.overlay}").`);
     if (p.busy) throw err('NO_SESSION', 'The Flow prompt box contains other text. Clear it to continue.');

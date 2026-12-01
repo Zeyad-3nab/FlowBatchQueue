@@ -10,9 +10,10 @@
  * adapter puts it into a later batch (or gives up after AGENT_MAX_TRIES batches).
  */
 import {
-  PageError, SEL, agentContainer, agentModeOn, blockingOverlay, findEditor, hideReady, kvGet, kvSet, matchResult, mediaIdOf, promptOfRow,
+  agentContainer, agentModeOn, blockingOverlay, findEditor, hideReady, kvGet, kvSet, matchResult, mediaIdOf, promptOfRow,
   readClaims, refreshHint, toastTexts, waitFor, type PageEnv, type SubmitVerdict,
 } from './page';
+import { PageError, mediaIds, query, queryAll, resultRows } from './ui';
 import {
   agentInstruction, classifyFailure, mediaKey, normalizePrompt, projectOfUrl, squash,
   type AgentBatchInfo, type AgentEnqueueReply, type AgentStatusReply,
@@ -55,8 +56,6 @@ const KEEP_BATCHES = 8;
 /** After the Agent replied with an error, results that are still on their way get this long before the rest go to the next batch. */
 export const AGENT_ERROR_GRACE_MS = 20_000;
 
-/** The Agent's chat (only used for hints; its text never proves a result). */
-const AGENT_PANEL = '[class*="agent"], [class*="chat"], [class*="conversation"]';
 const AGENT_BUSY = /progress_activity|Generating \d+ images?|Thinking…|Thinking\.\.\./i;
 const AGENT_DONE = /have been generated|here are your \d+ generated|generated \d+ images?/i;
 /** An error reply of the Agent (seen live on 2026-12-01: "Something went wrong. Please try again."). */
@@ -97,7 +96,7 @@ export function agentPanelText(doc: Document): string {
   const parts: string[] = [];
   const box = agentContainer(doc);
   if (box) parts.push((box.textContent ?? '').replace(findEditor(doc)?.textContent ?? '\u0000', ' '));
-  for (const e of doc.querySelectorAll(AGENT_PANEL)) if (!box || !box.contains(e)) parts.push(e.textContent ?? '');
+  for (const e of queryAll<Element>(doc, 'agentChat')) if (!box || !box.contains(e)) parts.push(e.textContent ?? '');
   return parts.join(' ').replace(/\s+/g, ' ').trim();
 }
 
@@ -127,7 +126,7 @@ export function agentEnqueue(env: PageEnv, req: { job: string; prompt: string; m
     s.batches.push(b);
   }
   b.model = req.model; b.aspect = req.aspect; b.size = Math.max(1, req.size);
-  const before = [...doc.querySelectorAll(SEL.media)].map(e => mediaKey(mediaIdOf(e))).filter(Boolean);
+  const before = mediaIds(doc).map(mediaKey);
   const it: AgentItem = { job: req.job, prompt: normalizePrompt(req.prompt), before, addedAt: now, tries };
   b.items.push(it);
   b.lastAddAt = now;
@@ -143,7 +142,9 @@ const NO_AGENT = 'Flow Agent is not available in the Flow tab. Open the Flow Age
 async function writeInstruction(env: PageEnv, b: AgentBatch): Promise<boolean> {
   const doc = env.doc;
   if (!agentModeOn(doc)) {
-    const sw = doc.querySelector<HTMLButtonElement>(SEL.agent);
+    // Neither layout detected (no Agent controls around the prompt box, no switch). The panel may still be rendering: the
+    // batch stays collected with this note, and the next status poll tries again.
+    const sw = query<HTMLButtonElement>(doc, 'agentSwitch');
     if (!sw) throw new PageError('UI_CHANGED', NO_AGENT);
     sw.click();
     if (!await waitFor(env, () => agentModeOn(doc), 3000)) throw new PageError('UI_CHANGED', NO_AGENT);
@@ -219,8 +220,8 @@ function info(env: PageEnv, b: AgentBatch): AgentBatchInfo {
     const base = new Set(items[0].before);
     const prompts = new Set(items.map(i => i.prompt));
     const claims = readClaims(env);
-    for (const row of env.doc.querySelectorAll(SEL.row)) {
-      const fresh = [...row.querySelectorAll(SEL.media)].map(e => mediaKey(mediaIdOf(e))).filter(k => k && !base.has(k) && !claims[k]);
+    for (const row of resultRows(env.doc)) {
+      const fresh = queryAll<Element>(row, 'media').map(e => mediaKey(mediaIdOf(e))).filter(k => k && !base.has(k) && !claims[k]);
       if (fresh.length && !prompts.has(promptOfRow(row))) unmatched++;
     }
   }
@@ -337,7 +338,7 @@ export function agentGate(env: PageEnv, o: { repeat?: boolean }): SubmitVerdict 
   const b = same.find(x => x.sentAt === undefined) ?? same[same.length - 1];
   if (!b) return undefined;
   if (b.sentAt !== undefined || o.repeat) return 'duplicate';
-  const gen = env.doc.querySelector<HTMLButtonElement>(SEL.generate);
+  const gen = query<HTMLButtonElement>(env.doc, 'generate');
   if (!gen || gen.disabled || blockingOverlay(env.doc)) return 'not_ready';
   b.sentAt = env.now();
   b.errorsAtSend = countErrors(agentPanelText(env.doc));

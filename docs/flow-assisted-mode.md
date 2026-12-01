@@ -159,8 +159,11 @@ content script on that origin. No `scripting`, `tabs`, `debugger`, `webRequest`,
 
 - References (`@name`), video and Flow upscales are not supported in this mode yet.
 - Result detection relies on Flow's current page structure (`.batch-container` rows, `data-media-id`, button labels
-  "Start generation", "Settings trigger", "Select model family", "Download"). A Flow redesign pauses or fails jobs with
-  "Flow's page did not respond as expected" until the selectors are updated in `src/adapters/flow-assist/page.ts`.
+  "Start generation", "Settings trigger", "Select model family", "Download"). Every selector lives in one table,
+  `FLOW_UI` in `src/adapters/flow-assist/ui.ts`, with fallbacks for markup seen live (Flow's `flow-*` component tags,
+  ARIA roles, "Open session history" for the Agent panel). If a Flow redesign removes an element, the job's error or the
+  batch's pause names it and what was looked for (e.g. "Flow's Generate button was not found … (looked for: …)"); fix it
+  by updating that table.
 - A very long prompt is matched on the part Flow shows. Two queued prompts that share their first ~70 characters could be
   confused if both are generating at once (they never are: one job at a time). Flow Agent batches match exact text only.
 - Flow Agent batch mode, not yet validated live by the extension itself (the 5- and 20-prompt runs were done by hand

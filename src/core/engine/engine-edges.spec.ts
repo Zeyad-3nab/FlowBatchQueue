@@ -410,3 +410,43 @@ describe('prompt/validate/zip/classify defensive branches', () => {
     expect(normalizePollError('plain string')).toMatchObject({ code: 'TRANSIENT', message: 'plain string' });
   });
 });
+
+describe('SessionCheckFailed (recovery R6: the startup session probe failed)', () => {
+  const NO = { code: 'NO_SESSION' as const, message: 'Open a Google Flow project tab (signed in).' };
+
+  it('a running batch pauses as NEEDS_SESSION, journaled with the reason; jobs keep state, keys and attempts; no extra probe', async () => {
+    const r = make('a\n\nb', { script: new Script().latency({}, 30_000) });
+    r.start();
+    await r.advance(3000);
+    const before = Object.values(r.state.jobs).map(j => ({ id: j.id, status: j.status, attempts: j.attempts, key: j.idempotencyKey, remoteRef: j.remoteRef }));
+    const res = r.dispatch({ type: 'SessionCheckFailed', error: NO });
+    expect(r.state.batch).toMatchObject({ status: 'paused_system', pauseReason: 'NEEDS_SESSION' });
+    expect(res.changes).toContainEqual({ entity: 'journal', type: 'session_check_failed', data: { code: 'NO_SESSION', message: NO.message } });
+    expect(res.effects.some(e => e.type === 'probeSession')).toBe(false);
+    expect(Object.values(r.state.jobs).map(j => ({ id: j.id, status: j.status, attempts: j.attempts, key: j.idempotencyKey, remoteRef: j.remoteRef }))).toEqual(before);
+    expect(checkInvariants(r.state)).toEqual([]);
+    const polls = r.remote.callsOf('poll').length;
+    await r.advance(60_000);
+    expect(r.remote.callsOf('poll')).toHaveLength(polls);                    // polling is suspended like any NEEDS_SESSION pause
+    r.dispatch({ type: 'SessionRestored' });
+    r.dispatch({ type: 'Tick' });
+    await r.runToRest();
+    expect(r.state.batch.outcome).toBe('success');
+    expect(r.submitCalls).toHaveLength(2);                                     // nothing resubmitted
+  });
+
+  it('ignored unless the batch is running (user pause, stop, already paused, finished)', async () => {
+    const r = make('a', { script: new Script().latency({}, 30_000) });
+    r.start();
+    await r.advance(1000);
+    r.dispatch({ type: 'UserPause' });
+    const s = r.state;
+    expect(r.dispatch({ type: 'SessionCheckFailed', error: NO }).changes).toEqual([]);
+    expect(r.state).toBe(s);
+    expect(r.state.batch.status).toBe('paused');
+    r.dispatch({ type: 'UserResume' });
+    await r.runToRest();
+    expect(r.state.batch.status).toBe('completed');
+    expect(r.dispatch({ type: 'SessionCheckFailed', error: NO }).changes).toEqual([]);
+  });
+});

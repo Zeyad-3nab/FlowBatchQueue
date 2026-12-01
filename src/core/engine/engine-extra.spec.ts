@@ -130,9 +130,11 @@ describe('AT-CFG-04 mock adapter only; no network client in the source tree', ()
   });
 
   it('the Flow page code never clicks Generate / the Agent send arrow, and never synthesises key or mouse events (the user does)', () => {
-    for (const f of ['page.ts', 'agent.ts', 'content.ts']) {
+    for (const f of ['page.ts', 'agent.ts', 'content.ts', 'ui.ts']) {
       const src = readFileSync(join(root, 'adapters', 'flow-assist', f), 'utf8');
       expect(src, f).not.toMatch(/SEL\.generate\)?[^;\n]*\.click\(/);
+      expect(src, f).not.toMatch(/['"]generate['"]\)?[^;\n]*\.click\(/);       // ui.ts lookups: query(doc, 'generate')…click(
+      expect(src, f).not.toMatch(/\bgen\??\.click\(/);                          // the Generate element held in a variable
       expect(src, f).not.toMatch(/Start generation"\][^;\n]*\.click\(/);
       expect(src, f).not.toMatch(/dispatchEvent\(|new (Keyboard|Mouse|Pointer|Input)Event\(/);
     }

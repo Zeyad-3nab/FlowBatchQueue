@@ -114,7 +114,8 @@ export type AgentStatusReply =
 
 export type PageErrorCode = 'NO_SESSION' | 'BUSY' | 'UI_CHANGED' | 'NOT_FOUND' | 'REFUSED';
 
-export interface PingReply { project?: string; ready: boolean; overlay?: string; busy?: boolean }
+/** `missing`: essential Flow controls not found on a project page (ui.ts missingEssentials), e.g. after a Flow layout change. */
+export interface PingReply { project?: string; ready: boolean; overlay?: string; busy?: boolean; missing?: string[] }
 export interface PrepareReply { project: string; before: string[]; preparedAt: number }
 export interface FocusReply { focused: boolean }
 export type StatusReply =

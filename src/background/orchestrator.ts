@@ -295,8 +295,11 @@ export class Orchestrator {
     await this.apply(batchId, { type: 'JobCancelConfirmed', jobId, token, proof: 'remote_cancelled' });
   }
 
-  /** NEEDS_SESSION auto-resume (TD-17): a successful connect() resumes the batch. Rate-limited per batch. */
-  private async probeSession(batchId: BatchId, force = false): Promise<void> {
+  /**
+   * NEEDS_SESSION auto-resume (TD-17): a successful connect() resumes the batch. Rate-limited per batch.
+   * `pauseOnFailure` (R6, startup): a failed probe pauses a still-running batch as NEEDS_SESSION through the reducer.
+   */
+  private async probeSession(batchId: BatchId, force = false, pauseOnFailure = false): Promise<void> {
     const last = this.lastProbe.get(batchId) ?? -Infinity;
     if (!force && this.now - last < SESSION_PROBE_EVERY_MS) return;
     this.lastProbe.set(batchId, this.now);
@@ -306,8 +309,11 @@ export class Orchestrator {
       await this.d.adapter.connect({ signal: ac.signal, idempotencyKey: `probe:${batchId}`, now: () => this.now });
       this.d.timers.clearTimeout(t);
       if (!this.dead) await this.apply(batchId, { type: 'SessionRestored' });
-    } catch {
+    } catch (e) {
       this.d.timers.clearTimeout(t);
+      if (pauseOnFailure && !this.dead) {
+        await this.apply(batchId, { type: 'SessionCheckFailed', error: normalizePollError(e, ac.signal.aborted ? 'timeout' : undefined) });
+      }
       this.wakeAt(this.now + SESSION_PROBE_EVERY_MS);
     }
   }
@@ -384,14 +390,29 @@ export class Orchestrator {
           await this.apply(b.id, { type: 'Tick' });
         }
         await this.downloads.recover();                                   // R5
-        if (this.d.adapter.capabilities().needsSession && (reason === 'startup' || reason === 'installed')) {
-          for (const b of await this.d.store.activeBatches()) if (b.status === 'running') void this.step(() => this.probeSession(b.id, true)); // R6
+        if (reason === 'startup' || reason === 'installed') {                // R6, per job: only batches with work for a session adapter
+          for (const b of await this.d.store.activeBatches()) {
+            if (b.status === 'running' && await this.batchNeedsSession(b.id)) void this.step(() => this.probeSession(b.id, true, true));
+          }
         }
         await this.d.store.appendJournal({ at: this.now, type: 'recovered', data: { reason } });
         this.d.broadcast.post({ store: 'meta', ids: ['recovered'] });       // R8
       });
     });
     void this.tick();
+  }
+
+  /** Does a job of `model` need a signed-in session? Asked of the adapter that owns the job (the router splits by model). */
+  needsSession(model: string): boolean {
+    const a = this.d.adapter;
+    return a.needsSessionFor ? a.needsSessionFor(model) : a.capabilities().needsSession;
+  }
+
+  /** R6: does the batch still have work (pending or running jobs) for an adapter that needs a session? */
+  private async batchNeedsSession(batchId: BatchId): Promise<boolean> {
+    const st = await this.state(batchId);
+    if (!st) return false;
+    return Object.values(st.jobs).some(j => (j.status === 'pending' || j.status === 'running') && this.needsSession(j.request.model));
   }
 
   /** Simulated worker death (tests): in-flight steps vanish without emitting events; the database survives. */

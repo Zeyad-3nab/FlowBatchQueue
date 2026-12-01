@@ -16,6 +16,8 @@ export type EngineEvent =
   | { type: 'JobFailed'; jobId: JobId; token: LeaseToken; phase: 'submit' | 'poll' | 'finalize'; error: FlowError }
   | { type: 'JobCancelConfirmed'; jobId: JobId; token: LeaseToken; proof: 'not_accepted' | 'remote_cancelled' }
   | { type: 'SessionRestored' }
+  /** Recovery R6: the session probe for a running batch failed (background-lifecycle §4). */
+  | { type: 'SessionCheckFailed'; error: FlowError }
   | { type: 'StorageFull' };
 
 export type Effect =

@@ -2,7 +2,9 @@
  * RoutingAdapter: the service worker wires ONE FlowAdapter; this one forwards each call to the adapter that owns it.
  *  - submit by model id (`flow-*` → Google Flow assisted, anything else → demo),
  *  - poll / cancel by job reference prefix, fetchAsset by media reference prefix,
- *  - connect (used only to resume NEEDS_SESSION pauses, which only Flow raises) → Flow.
+ *  - connect (used only to resume NEEDS_SESSION pauses, which only Flow raises) → Flow,
+ *  - needsSessionFor by model id: the session requirement belongs to the job's own adapter. The merged
+ *    `capabilities().needsSession` stays false because not EVERY job needs one; recovery asks per job (orchestrator R6).
  * Both adapters are non-idempotent and abortable, so the merged contract is exact for both.
  */
 import type { AssetRef } from '../core/types';
@@ -27,8 +29,13 @@ export class RoutingAdapter implements FlowAdapter {
   listAssets(ctx: CallContext): Promise<AssetRef[]> { return this.demo.listAssets(ctx); }
   uploadAsset(file: { name: string; mime: string; data: Blob }, ctx: CallContext): Promise<AssetRef> { return this.demo.uploadAsset(file, ctx); }
 
-  submit(req: GenerationRequest, ctx: CallContext): Promise<SubmitOutcome> {
-    return (isFlowModel(req.model) ? this.flow : this.demo).submit(req, ctx);
+  private byModel(model: string): FlowAdapter { return isFlowModel(model) ? this.flow : this.demo; }
+
+  submit(req: GenerationRequest, ctx: CallContext): Promise<SubmitOutcome> { return this.byModel(req.model).submit(req, ctx); }
+
+  needsSessionFor(model: string): boolean {
+    const a = this.byModel(model);
+    return a.needsSessionFor ? a.needsSessionFor(model) : a.capabilities().needsSession;
   }
 
   private byRef(ref: string): FlowAdapter { return ref.startsWith(REF_PREFIX) ? this.flow : this.demo; }

@@ -42,6 +42,7 @@ function handle(d: Draft, e: EngineEvent): void {
     case 'JobFailed': return jobFailed(d, e);
     case 'JobCancelConfirmed': return jobCancelConfirmed(d, e);
     case 'SessionRestored': return sessionRestored(d);
+    case 'SessionCheckFailed': return sessionCheckFailed(d, e.error);
     case 'StorageFull': return storageFull(d);
   }
 }
@@ -748,6 +749,17 @@ function sessionRestored(d: Draft): void {
   const b = d.batch;
   if (b.status === 'paused_system' && b.pauseReason === 'NEEDS_SESSION') d.patchBatch(x => { x.status = 'running'; delete x.pauseReason; });
   else d.ignored = true;
+}
+
+/**
+ * R6: a running batch whose session probe failed pauses as NEEDS_SESSION. Nothing else changes: jobs keep their state, leases
+ * and keys, and settle stops their timeout clocks. There is no probe effect: the orchestrator has just probed, and its tick
+ * re-probes paused batches (rate-limited) until SessionRestored. Any other status ignores it (the user paused or stopped).
+ */
+function sessionCheckFailed(d: Draft, error: FlowError): void {
+  if (d.batch.status !== 'running') { d.ignored = true; return; }
+  d.patchBatch(x => { x.status = 'paused_system'; x.pauseReason = 'NEEDS_SESSION'; });
+  d.note('session_check_failed', { code: error.code, message: error.message });
 }
 
 function storageFull(d: Draft): void {

@@ -224,3 +224,53 @@ describe('Flow layouts (live 2026-11-30 and 2026-12-01)', () => {
     expect(t).not.toMatch(/Generate exactly/);
   });
 });
+
+describe('Flow Agent detection when the layout changes (ui.ts fallbacks)', () => {
+  const pageWith = (layout: 'switch' | 'panel' | 'none', clock = { t: 1_000_000 }) => {
+    const page = new FakeFlowAgentPage(() => clock.t, layout);
+    page.userSendAfterMs = false;
+    const send = (req: Parameters<typeof handle>[1]) => page.send(9, req, new AbortController().signal);
+    return { page, clock, send };
+  };
+
+  it('the panel layout is still detected when "Agent settings" is renamed ("Open session history" remains)', () => {
+    new FakeFlowAgentPage(() => 0, 'panel');
+    document.querySelector('button[aria-label="Agent settings"]')!.setAttribute('aria-label', 'Session settings');
+    expect(agentModeOn(document)).toBe(true);
+    document.querySelector('button[aria-label="Open session history"]')!.setAttribute('aria-label', 'History');
+    expect(agentModeOn(document)).toBe(false);                                 // nothing left to recognise: not guessed
+  });
+
+  it('a stray "Open session history" in the results list is not Agent mode, even when rows lose ".batch-container"', () => {
+    new FakeFlowAgentPage(() => 0, 'switch');
+    for (const r of document.querySelectorAll('.batch-container')) r.className = 'row';
+    const stray = document.createElement('button'); stray.setAttribute('aria-label', 'Open session history');
+    document.querySelector('flow-batch-info')!.append(stray);
+    expect(agentModeOn(document)).toBe(false);
+  });
+
+  it('no Agent panel: the batch stays collected with a clear note; nothing is written or sent', async () => {
+    const { page, clock, send } = pageWith('none');
+    data(await send({ op: 'agentEnqueue', job: 'j1', prompt: 'a red apple', model: 'Nano Banana 2.1', aspect: '1:1', size: 20 }));
+    clock.t += AGENT_QUIET_MS + 1;
+    expect(data<AgentStatusReply>(await send({ op: 'agentStatus', job: 'j1' })))
+      .toMatchObject({ state: 'queued', note: expect.stringMatching(/^Flow Agent is not available in the Flow tab/) });
+    expect(page.editor.textContent).toBe('');
+  });
+
+  it('an Agent panel that renders late: the next status poll finds it and writes the batch instruction (the user still sends)', async () => {
+    const { page, clock, send } = pageWith('none');
+    data(await send({ op: 'agentEnqueue', job: 'j1', prompt: 'a red apple', model: 'Nano Banana 2.1', aspect: '1:1', size: 20 }));
+    clock.t += AGENT_QUIET_MS + 1;
+    expect(data<AgentStatusReply>(await send({ op: 'agentStatus', job: 'j1' })).state).toBe('queued');
+    const marker = document.createElement('button');                       // Flow finishes rendering the Agent controls
+    marker.setAttribute('aria-label', 'Agent settings');
+    document.querySelector('flow-prompt-box')!.append(marker);
+    clock.t += 1_000;
+    const s = data<AgentStatusReply>(await send({ op: 'agentStatus', job: 'j1' }));
+    expect(s).toMatchObject({ state: 'waiting_user', sealedNow: true });
+    expect('note' in s ? s.note : undefined).toBeUndefined();
+    expect(squash(page.editor.textContent ?? '')).toContain(squash('1. a red apple'));
+    expect(agentWaiting(page.env)).toBeDefined();                              // waits for the user's own press
+  });
+});

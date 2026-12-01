@@ -581,3 +581,80 @@ describe('one-to-one result matching (real 20-row Flow Agent snapshot)', () => {
     expect(claimedBy(f.env, agent20Id('8ebf34a9'))).toBeUndefined();
   });
 });
+
+describe('Flow UI changes: detection fallbacks and failure reasons (ui.ts)', () => {
+  let f: Fixture;
+  beforeEach(() => { f = buildFlow(); });
+  const editorEl = () => document.querySelector<HTMLElement>('.ProseMirror')!;
+
+  it('ping names the essential controls it cannot find on a project page', () => {
+    expect(ping(f.env).missing).toBeUndefined();
+    document.querySelector('button[aria-label="Start generation"]')!.setAttribute('aria-label', 'Create');
+    expect(ping(f.env)).toMatchObject({ ready: true, missing: ['Flow\'s Generate button'] });
+    editorEl().remove();
+    expect(ping(f.env)).toMatchObject({ ready: false, missing: ['Flow\'s prompt box', 'Flow\'s Generate button'] });
+  });
+
+  it('a prompt box that renders late (tab still loading) is waited for; then the prompt is prepared normally', async () => {
+    const ed = editorEl();
+    const host = ed.parentElement!;
+    ed.remove();
+    let sleeps = 0;
+    const sleep = f.env.sleep;
+    f.env.sleep = async ms => { if (++sleeps === 5) host.prepend(ed); await sleep(ms); };
+    const r = await prepare(f.env, REQ);
+    expect(r.project).toBe(PROJECT);
+    expect(text()).toBe(REQ.prompt);
+    expect(f.generateClicks).toEqual({ trusted: 0, untrusted: 0 });
+  });
+
+  it('a prompt box that never appears ⇒ NO_SESSION (the batch pauses) naming the missing box', async () => {
+    editorEl().remove();
+    await expect(prepare(f.env, REQ)).rejects.toMatchObject({
+      code: 'NO_SESSION', message: expect.stringMatching(/^Flow's prompt box was not found in this Flow project tab\. Reload the tab/),
+    });
+  });
+
+  it('a prompt box without role="textbox" is still used (ProseMirror fallback)', async () => {
+    editorEl().removeAttribute('role');
+    await prepare(f.env, REQ);
+    expect(text()).toBe(REQ.prompt);
+  });
+
+  it('a renamed settings button ⇒ UI_CHANGED that names it and what was looked for; nothing typed', async () => {
+    document.querySelector('button[aria-label="Settings trigger"]')!.setAttribute('aria-label', 'Options');
+    await expect(prepare(f.env, REQ)).rejects.toMatchObject({
+      code: 'UI_CHANGED', message: 'Flow\'s settings button was not found. Flow\'s page may have changed (looked for: button[aria-label="Settings trigger"]).',
+    });
+    expect(text()).toBe('');
+  });
+
+  it('a renamed Generate button ⇒ UI_CHANGED naming Generate (it is never clicked either way)', async () => {
+    document.querySelector('button[aria-label="Start generation"]')!.setAttribute('aria-label', 'Create');
+    await expect(prepare(f.env, REQ)).rejects.toMatchObject({ code: 'UI_CHANGED', message: expect.stringMatching(/^Flow's Generate button was not found\./) });
+    expect(f.generateClicks).toEqual({ trusted: 0, untrusted: 0 });
+  });
+
+  it('model menu entries rendered as a listbox ([role=option]) are still picked', async () => {
+    const realAppend = document.body.append.bind(document.body);
+    document.body.append = (...nodes: (Node | string)[]) => {
+      for (const n of nodes) if (n instanceof Element) n.querySelectorAll('[role="menuitem"]').forEach(i => i.setAttribute('role', 'option'));
+      realAppend(...nodes);
+    };
+    try {
+      await prepare(f.env, REQ);
+    } finally {
+      document.body.append = realAppend;
+    }
+    expect(document.querySelector('button[aria-label="Settings trigger"]')!.textContent).toContain('Nano Banana 2.1');
+  });
+
+  it('download: the row is found without ".batch-container"; a missing Download button is a named UI_CHANGED', () => {
+    const id = 'cccccccc-0000-4000-8000-000000000000';
+    const row = addResultRow('renamed row', id);
+    row.className = 'something-else';
+    expect(download(f.env, id)).toEqual({ clicked: true });
+    row.querySelector('button[aria-label="Download"]')!.remove();
+    expect(() => download(f.env, id)).toThrow(/^the result's Download button was not found for this result\. Flow's page may have changed/);
+  });
+});

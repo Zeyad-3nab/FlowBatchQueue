@@ -27,6 +27,8 @@ export class FakeFlowTab implements FlowBridge {
   previewFails = false;
   /** Throw from `prepare` AFTER doing the work, once (simulates a lost reply). */
   loseNextPrepareReply = false;
+  /** Flow changed its layout: `ping` reports these essential controls as missing and the tab as not ready. */
+  uiMissing: string[] | undefined;
 
   box = '';
   mine: { prompt: string; at: number; clickedAt?: number } | undefined;
@@ -46,6 +48,9 @@ export class FakeFlowTab implements FlowBridge {
   modes: (string | undefined)[] = [];
   /** Generations started while an earlier one was still running (must stay 0). */
   overlapping = 0;
+  /** Session checks (`connect` → findTab + ping) and every findTab call (any Flow operation). */
+  pings = 0;
+  findTabCalls = 0;
   private seq = 0;
 
   constructor(private readonly now: () => number) {}
@@ -72,6 +77,7 @@ export class FakeFlowTab implements FlowBridge {
   async focusTab(tabId: number): Promise<void> { void tabId; this.focusTabCalls++; }
 
   async findTab(project?: string): Promise<FlowTab | undefined> {
+    this.findTabCalls++;
     if (!this.open || (project && project !== this.project)) return undefined;
     return { tabId: 7, project: this.project };
   }
@@ -83,6 +89,8 @@ export class FakeFlowTab implements FlowBridge {
     const ok = <T>(data: T): CsReply => ({ ok: true, data });
     switch (req.op) {
       case 'ping': {
+        this.pings++;
+        if (this.uiMissing) return ok<PingReply>({ project: this.project, ready: false, busy: false, missing: this.uiMissing });
         const busy = this.box !== '' && !(this.mine && this.mine.prompt === this.box && !this.mine.clickedAt);
         return ok<PingReply>({ project: this.project, ready: true, ...(this.overlay ? { overlay: this.overlay } : {}), busy });
       }
