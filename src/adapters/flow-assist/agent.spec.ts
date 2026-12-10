@@ -7,8 +7,8 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { FakeFlowAgentPage } from '../../test/fakes/flow-agent-page';
 import { agentModeOn, gateUserSubmit, handle, focusPrompt, ping, prepare } from './page';
-import { AGENT_MISSING_AFTER_DONE_MS, AGENT_MISSING_HARD_MS, AGENT_QUIET_MS, AGENT_UNCONFIRMED_SEND_MS, agentWaiting } from './agent';
-import { AGENT20_PROMPTS } from './fixtures/agent-validation-20';
+import { AGENT_ABANDON_MS, AGENT_MISSING_AFTER_DONE_MS, AGENT_MISSING_HARD_MS, AGENT_QUIET_MS, AGENT_UNCONFIRMED_SEND_MS, agentWaiting } from './agent';
+import { AGENT20_PROMPTS, agentRowHtml } from './fixtures/agent-validation-20';
 import { agentBatchSizeOf, agentInstruction, repeatedGroups, squash, type AgentStatusReply, type CsReply } from './shared';
 
 const data = <T>(r: CsReply): T => { if (!r.ok) throw new Error(`${r.code}: ${r.message}`); return r.data as T; };
@@ -117,6 +117,75 @@ describe('Flow Agent batches on the page', () => {
     expect(data(await enqueue('b', 'two', 2))).toMatchObject({ batch: 2 }); // re-queued into the next batch
   });
 
+  it('Flow keeps only ~10 result rows in the page (virtualised list): results further down are found by scrolling, and downloaded', async () => {
+    page.virtualise(10);
+    const prompts = AGENT20_PROMPTS.slice(0, 12);
+    for (const [i, p] of prompts.entries()) data(await enqueue(`j${i}`, p, 12));
+    await status('j0');
+    page.userSendAfterMs = 0;
+    await status('j0');                                                      // the user sends; the Agent makes all 12
+    clock.t += page.generationMs + page.spreadMs + 2_000;
+    await status('j0');
+    expect(page.panelText).toMatch(/All 12 images have been generated/);
+    expect(document.querySelectorAll('.batch-container')).toHaveLength(10);  // two rows are not in the page
+    const got = new Map<string, string[]>();
+    for (const [i] of prompts.entries()) {
+      const r = await status(`j${i}`);
+      expect(r.state, `j${i}`).toBe('done');
+      if (r.state === 'done') got.set(`j${i}`, r.mediaIds);
+    }
+    expect(new Set([...got.values()].flat()).size).toBe(12);                // one result each, none shared
+    expect(page.scrollTop).toBe(0);                                         // the list is put back where it was
+    // the oldest result is out of the page again; its download scrolls to it first
+    const oldest = page.rowIds.length ? [...got.values()].flat().find(id => !page.rowIds.includes(id))! : '';
+    expect(oldest).toBeTruthy();
+    expect(data(await send({ op: 'download', mediaId: oldest }))).toEqual({ clicked: true });
+    expect(page.downloads).toContain(oldest);
+  });
+
+  it('a batch the Agent has finished no longer holds up the next one while a result is still missing (live: "10/11" held 3 batches)', async () => {
+    data(await enqueue('a', 'one', 2)); data(await enqueue('b', 'two', 2));
+    await status('a');
+    page.userSendAfterMs = 0;
+    page.dropOnSend = { 0: [2] };
+    await status('a');
+    clock.t += page.generationMs + page.spreadMs + 2_000;
+    expect((await status('a')).state).toBe('done');
+    page.userSendAfterMs = false;
+    data(await enqueue('c', 'three', 2));
+    clock.t += AGENT_QUIET_MS;
+    expect(await status('c')).toMatchObject({ state: 'waiting_user', batch: { seq: 2, count: 1 } });
+    expect((await status('b')).state).toBe('generating');                   // still looked for until its deadline
+    clock.t += AGENT_MISSING_AFTER_DONE_MS + 1;
+    expect((await status('b')).state).toBe('missing');
+  });
+
+  it('an earlier batch\'s "generated" reply still in the chat does not finish the next batch, nor let a third one go while the Agent works', async () => {
+    data(await enqueue('a', 'one', 1));
+    await status('a');
+    page.userSendAfterMs = 0;
+    await status('a');
+    clock.t += page.generationMs + page.spreadMs + 2_000;
+    expect((await status('a')).state).toBe('done');
+    expect(page.panelText).toMatch(/have been generated/);                  // stays in the chat history
+    page.userSendAfterMs = false;
+    data(await enqueue('b', 'two', 1));
+    clock.t += AGENT_QUIET_MS;
+    expect((await status('b')).state).toBe('waiting_user');
+    expect(gateUserSubmit(page.env)).toBe('allow');                         // sent; the Agent shows no progress line yet
+    page.editor.textContent = '';
+    clock.t += 3_000;
+    expect((await status('b')).state).toBe('generating');
+    data(await enqueue('c', 'three', 1));
+    clock.t += AGENT_QUIET_MS;
+    expect(await status('c')).toMatchObject({ state: 'queued', note: expect.stringMatching(/batch 2 to finish/) });
+    expect(page.editor.textContent).toBe('');                               // nothing written into the box meanwhile
+    page.say('Here is your generated image based on the prompt.');          // a NEW reply: batch 2 is finished
+    clock.t += AGENT_QUIET_MS;
+    await status('b');
+    expect((await status('c')).state).toBe('waiting_user');
+  });
+
   it('without any completion hint, the hard deadline after sending applies', async () => {
     data(await enqueue('a', 'one', 1));
     await status('a');
@@ -139,6 +208,87 @@ describe('Flow Agent batches on the page', () => {
     await status('a');
     const t = document.createElement('mat-snack-bar-container'); t.textContent = 'You are out of credits'; document.body.append(t);
     expect(await status('a')).toMatchObject({ state: 'failed', kind: 'quota' });
+  });
+
+  it('an unsent batch whose jobs were stopped no longer holds up the next batch (its instruction is cleared)', async () => {
+    data(await enqueue('a', 'one', 1));
+    expect((await status('a')).state).toBe('waiting_user');                 // in the box; the user never sends it
+    clock.t += 5_000;
+    data(await enqueue('c', 'three', 1));
+    const q = await status('c');
+    expect(q).toMatchObject({ state: 'queued', note: expect.stringMatching(/Waiting for Flow Agent batch 1.*press Enter/) });
+    clock.t += AGENT_ABANDON_MS;                                             // 'a' is no longer polled (stopped in the panel)
+    const s = await status('c');
+    expect(s).toMatchObject({ state: 'waiting_user', batch: { seq: 2, count: 1 } });
+    expect(page.editor.textContent).toBe(agentInstruction(['three'], 'Nano Banana 2.1', '1:1'));
+    expect((await status('a')).state).toBe('lost');                        // if it ever asks again, the adapter re-queues it
+    expect(page.sends).toHaveLength(0);
+  });
+
+  it('a stopped prompt leaves a sealed batch: the instruction is written again with the prompts still followed', async () => {
+    data(await enqueue('a', 'one', 2)); data(await enqueue('b', 'two', 2));
+    expect((await status('a')).state).toBe('waiting_user');
+    clock.t += AGENT_ABANDON_MS + 1;
+    expect((await status('b')).state).toBe('waiting_user');
+    expect(page.editor.textContent).toBe(agentInstruction(['two'], 'Nano Banana 2.1', '1:1'));
+  });
+
+  it('batches from another project in the same tab are dropped; a sent one there is given up, not waited for', async () => {
+    const href = page.env.href;
+    page.env.href = () => 'https://flow.google.com/project/aaaaaaaa-0000-4000-8000-000000000001';
+    data(await enqueue('a', 'one', 1));
+    await status('a');
+    gateUserSubmit(page.env);                                                 // sent in the other project
+    page.editor.textContent = '';
+    data(await enqueue('x', 'two', 1));                                       // collected there, never sealed
+    page.env.href = href;                                                     // the user opens another project in this tab
+    page.editor.textContent = '';
+    data(await enqueue('c', 'three', 1));
+    expect(await status('c')).toMatchObject({ state: 'waiting_user', batch: { count: 1 } });
+    expect((await status('a')).state).toBe('missing');
+  });
+
+  it('a sent batch in this project is not given up while its job is paused (its images may still come)', async () => {
+    data(await enqueue('a', 'one', 1));
+    await status('a');
+    expect(gateUserSubmit(page.env)).toBe('allow');
+    document.querySelector('.agent-chat-panel')!.textContent = 'progress_activity Generating 1 image…';
+    page.editor.textContent = '';                                            // Flow took it
+    clock.t += AGENT_ABANDON_MS + 1;
+    data(await enqueue('c', 'three', 1));
+    expect(await status('c')).toMatchObject({ state: 'queued', note: expect.stringMatching(/batch 1 to finish/) });
+    expect((await status('a')).state).toBe('generating');
+  });
+
+  it('a sent batch whose jobs were stopped is settled on the page, so the next batch is written (live 2026-12-03)', async () => {
+    data(await enqueue('a', 'one', 2)); data(await enqueue('b', 'two', 2));
+    await status('a');
+    expect(gateUserSubmit(page.env)).toBe('allow');
+    document.querySelector('.agent-chat-panel')!.textContent = 'progress_activity Generating 2 images…';
+    page.editor.textContent = '';                                            // Flow took it
+    await status('a');
+    const scroller = document.querySelector('.scroller')!;
+    const tmp = document.createElement('div');
+    tmp.innerHTML = agentRowHtml('e1e1e1e1-0000-4000-8000-00000000000a', 'one');
+    scroller.prepend(tmp.firstElementChild!);                                 // 'one' arrived; 'two' never does
+    data(await enqueue('c', 'three', 1));                                     // a and b are no longer polled from here on
+    clock.t += AGENT_ABANDON_MS + 1;
+    expect(await status('c')).toMatchObject({ state: 'queued', note: expect.stringMatching(/batch 1 to finish/) });
+    clock.t += AGENT_MISSING_AFTER_DONE_MS;
+    expect(await status('c')).toMatchObject({ state: 'waiting_user', batch: { seq: 2 } });
+    const r = await status('a');                                              // if 'a' resumes, it gets its own image back
+    expect(r).toMatchObject({ state: 'done' });
+    expect((await status('b')).state).toBe('missing');
+  });
+
+  it('a stopped batch whose send Flow never took is cleared at once (the instruction stays in the box, no activity)', async () => {
+    data(await enqueue('a', 'one', 1));
+    await status('a');
+    expect(gateUserSubmit(page.env)).toBe('allow');                         // recorded, but Flow did not take it
+    data(await enqueue('c', 'three', 1));
+    clock.t += AGENT_ABANDON_MS + 1;
+    expect(await status('c')).toMatchObject({ state: 'waiting_user', batch: { seq: 2 } });
+    expect(page.editor.textContent).toBe(agentInstruction(['three'], 'Nano Banana 2.1', '1:1'));
   });
 
   it('cancel before sending removes the prompt from the instruction; the last one clears the box; after sending it is refused', async () => {
@@ -180,6 +330,7 @@ describe('Flow Agent batches on the page', () => {
     document.querySelector('.agent-chat-panel')!.textContent = 'All 1 images have been generated';
     await status('a');                                                       // batch 1 resolves (missing later) …
     clock.t += AGENT_MISSING_HARD_MS + 1;
+    await status('a2');                                                       // a2 is still followed (polled) all along
     await status('a');
     expect((await status('a2')).state).toBe('waiting_user');                 // … then batch 2 (same text) is written
     expect(gateUserSubmit(page.env)).toBe('allow');

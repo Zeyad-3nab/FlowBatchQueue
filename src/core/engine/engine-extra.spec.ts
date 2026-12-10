@@ -140,6 +140,15 @@ describe('AT-CFG-04 mock adapter only; no network client in the source tree', ()
     }
   });
 
+  it('reference images (ingredients.ts): no Generate/send click; the only synthetic events are the search box\'s and file input\'s input/change and Escape to close the picker', () => {
+    const src = readFileSync(join(root, 'adapters', 'flow-assist', 'ingredients.ts'), 'utf8');
+    expect(src).not.toMatch(/['"]generate['"]\)?[^;\n]*\.click\(|\bgen\??\.click\(|Start generation"\][^;\n]*\.click\(|SEL\.generate/);
+    expect(src).not.toMatch(/new (Mouse|Pointer|Input|Touch|Drag)Event\(/);
+    const events = [...src.matchAll(/new (\w*Event)\(\s*'([^']+)'/g)].map(m => `${m[1]}:${m[2]}`);
+    expect(new Set(events)).toEqual(new Set(['KeyboardEvent:keydown', 'Event:input', 'Event:change']));
+    expect([...src.matchAll(/key: '([^']+)'/g)].map(m => m[1])).toEqual(['Escape']);
+  });
+
   it('src/core imports nothing from adapters, ports, or the test tree (layering)', () => {
     const bad = files.filter(f => f.includes(join('src', 'core')) && /from\s+'\.\.\/\.\.\/(adapters|ports|test)\//.test(readFileSync(f, 'utf8')));
     expect(bad.map(f => relative(root, f))).toEqual([]);

@@ -32,6 +32,10 @@ export interface CommandArgs {
   ping: Record<string, never>;
   /** Is a Google Flow project tab open, signed in and free? */
   flowStatus: Record<string, never>;
+  /** Which of these @names have an image of that name in the open Flow project? (`checked: false` = no Flow tab to ask) */
+  flowReferences: { names: string[] };
+  /** Upload an image into the open Flow project as `<name>.<ext>`, so `@name` finds it. */
+  uploadReference: { name: string; mime: string; base64: string; replace?: boolean };
 }
 
 export type CommandName = keyof CommandArgs;

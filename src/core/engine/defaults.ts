@@ -25,7 +25,7 @@ export function defaultRetry(): RetryPolicy {
 
 export function defaultDownload(): DownloadConfig {
   return {
-    enabled: true, folderRoot: 'FlowBatch', namingTemplate: 'seq', maxAttempts: 4,
+    enabled: true, subfolders: false, folderRoot: 'FlowBatch', namingTemplate: 'seq', maxAttempts: 4,
     backoff: { baseMs: 2000, factor: 2, maxMs: 60_000, jitter: 0.2 }, maxUrlRecreations: 5,
     stallTimeoutMs: 60_000, urlFailureThreshold: 3, dataUrlMaxBytes: 1024 * 1024,
   };

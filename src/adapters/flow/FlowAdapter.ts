@@ -75,4 +75,14 @@ export interface FlowAdapter {
    * implement it; otherwise `capabilities().needsSession` applies to every job.
    */
   needsSessionFor?(model: string): boolean;
+  /**
+   * Google Flow: which of these @names have no image of that title in the open Flow project (`missing`). undefined = could not
+   * check (no Flow tab); a missing image is then reported when its prompt is prepared.
+   */
+  checkNamedAssets?(names: string[], ctx: CallContext): Promise<{ missing: string[] } | undefined>;
+  /**
+   * Google Flow: upload an image into the open Flow project so `@name` finds it. `exists`: an image of that name was already
+   * there and nothing was uploaded (unless `replace`).
+   */
+  uploadNamedAsset?(file: { name: string; mime: string; data: Blob; replace?: boolean }, ctx: CallContext): Promise<{ status: 'uploaded' | 'exists'; title: string; project: string }>;
 }

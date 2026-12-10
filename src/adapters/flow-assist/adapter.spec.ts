@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { FlowAssistAdapter, type FlowBridge } from './adapter';
+import { FlowAssistAdapter, promptText, type FlowBridge } from './adapter';
+import { parsePrompts } from '../../core/prompt/parser';
 import { RoutingAdapter } from '../router';
 import { DemoAdapter } from '../demo/demo-adapter';
 import { ChromeFlowBridge } from '../../infra/chrome/flow-bridge';
 import {
-  base64ToBlob, decodeMediaRef, decodeRef, encodeMediaRef, encodeRef, projectOfUrl, sniffMime, type CsReply, type CsRequest,
+  FLOW_MAX_REFS, base64ToBlob, decodeMediaRef, decodeRef, encodeMediaRef, encodeNameRef, encodeRef, projectOfUrl, sniffMime, type CsReply, type CsRequest,
 } from './shared';
 import type { CallContext, GenerationRequest } from '../flow/FlowAdapter';
 import type { FlowError } from '../../core/types';
@@ -34,10 +35,81 @@ function bridge(replies: Partial<Record<CsRequest['op'], CsReply | ((r: CsReques
 const ref = (over: Record<string, unknown> = {}) => encodeRef({ project: P, prompt: 'a red apple', model: 'Nano Banana 2.1', aspect: '1:1', at: 5, before: ['2eeba0ee-cfa6-447e-9b81-68bfc84d34f8'], ...over });
 
 describe('FlowAssistAdapter', () => {
-  it('capabilities: images only, no references, not idempotent, abortable, needs a session', () => {
+  it('capabilities: images only, @name reference images, not idempotent, abortable, needs a session', () => {
     const c = new FlowAssistAdapter(bridge({}).b).capabilities();
-    expect(c).toMatchObject({ id: 'flow-assist', kinds: ['image'], submitIsIdempotent: false, supportsAbort: true, needsSession: true, maxReferencesPerJob: 0 });
+    expect(c).toMatchObject({ id: 'flow-assist', kinds: ['image'], submitIsIdempotent: false, supportsAbort: true, needsSession: true, maxReferencesPerJob: FLOW_MAX_REFS, referenceRoles: ['reference'] });
     expect(c.models.map(m => m.id)).toEqual(['flow-nano-banana-2.1', 'flow-nano-banana-pro', 'flow-nano-banana-2-lite']);
+  });
+
+  it.each([
+    ['a boat; @Herodotus standing at the bow', 'a boat; Herodotus standing at the bow'],
+    ['x (@Herodotus) y', 'x (Herodotus) y'],
+    ['@Herodotus at the start', 'Herodotus at the start'],
+    ['ends with @Herodotus.', 'ends with Herodotus.'],
+    ['a @[Old Man] b, and "@Herodotus"', 'a Old Man b, and "Herodotus"'],
+  ])('the prompt text sent to Flow writes each @tag as its name: %s', (src, want) => {
+    expect(promptText(parsePrompts(src).prompts[0]!.segments)).toBe(want);
+  });
+
+  describe('reference images', () => {
+    const PREP: CsReply = { ok: true, data: { project: P, before: [], preparedAt: 42 } };
+    const withRefs = (o: Partial<GenerationRequest> = {}) => req({
+      prompt: [{ t: 'text', text: 'a boat; ' }, { t: 'ref', role: 'reference', name: 'herodotus', raw: '@Herodotus' }, { t: 'text', text: ' at the bow, near ' }, { t: 'ref', role: 'reference', name: 'boat 1', raw: '@[Boat 1]' }],
+      references: [{ role: 'reference', mediaRef: encodeNameRef('Herodotus') }, { role: 'reference', mediaRef: encodeMediaRef(P, 'feed0001-0000-4000-8000-000000000001') }],
+      ...o,
+    });
+
+    it('the prompt reads the names; the images go along as Flow ingredients and are kept in the job reference', async () => {
+      const { b, sent } = bridge({ prepare: PREP });
+      const out = await new FlowAssistAdapter(b).submit(withRefs(), ctx());
+      const refs = [{ name: 'Herodotus' }, { mediaId: 'feed0001-0000-4000-8000-000000000001', label: 'Boat 1' }];
+      expect(sent[0]).toMatchObject({ op: 'prepare', prompt: 'a boat; Herodotus at the bow, near Boat 1', refs });
+      expect(decodeRef(out.kind === 'accepted' ? out.remoteRef : '')?.r).toEqual(refs);
+    });
+
+    it('a prompt lost before it was sent is prepared again WITH its images; Agent batches get them too', async () => {
+      const { b, sent } = bridge({ status: { ok: true, data: { state: 'lost' } }, prepare: PREP, agentEnqueue: { ok: true, data: { project: P, at: 5, batch: 1, position: 1 } } });
+      const a = new FlowAssistAdapter(b);
+      await a.poll(ref({ r: [{ name: 'Herodotus' }] }), ctx());
+      expect(sent.find(x => x.op === 'prepare')).toMatchObject({ refs: [{ name: 'Herodotus' }] });
+      await a.submit(withRefs({ options: { submitMode: 'agent' } }), ctx());
+      expect(sent.find(x => x.op === 'agentEnqueue')).toMatchObject({ prompt: 'a boat; Herodotus at the bow, near Boat 1', refs: [{ name: 'Herodotus' }, { mediaId: 'feed0001-0000-4000-8000-000000000001' }] });
+    });
+
+    it.each([
+      ['a result from another Flow project', withRefs({ references: [{ role: 'reference', mediaRef: encodeMediaRef('11111111-2222-4333-8444-555555555555', 'feed0001-0000-4000-8000-000000000001') }] })],
+      ['a video frame role', withRefs({ references: [{ role: 'start', mediaRef: encodeNameRef('Herodotus') }] })],
+      ['too many images', withRefs({ references: Array.from({ length: FLOW_MAX_REFS + 1 }, (_, i) => ({ role: 'reference' as const, mediaRef: encodeNameRef(`n${i}`) })) })],
+    ])('rejects %s before touching Flow', async (_n, r) => {
+      const { b, sent } = bridge({ prepare: PREP });
+      await expect(new FlowAssistAdapter(b).submit(r, ctx())).rejects.toMatchObject({ code: 'INVALID_REQUEST', acceptance: 'not_accepted' });
+      expect(sent.filter(x => x.op === 'prepare')).toEqual([]);
+    });
+
+    it('uploadNamedAsset sends the image to the Flow tab; bad input is refused before that', async () => {
+      const { b, sent } = bridge({ uploadAsset: { ok: true, data: { status: 'uploaded', title: 'Herodotus.png', project: P } } });
+      const a = new FlowAssistAdapter(b);
+      const data = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+      expect(await a.uploadNamedAsset({ name: ' Herodotus ', mime: 'image/png', data }, ctx())).toEqual({ status: 'uploaded', title: 'Herodotus.png', project: P });
+      expect(sent).toEqual([{ op: 'uploadAsset', name: 'Herodotus', mime: 'image/png', base64: btoa(String.fromCharCode(0x89, 0x50, 0x4e, 0x47)) }]);
+      await expect(a.uploadNamedAsset({ name: 'a:b', mime: 'image/png', data }, ctx())).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+      await expect(a.uploadNamedAsset({ name: 'x', mime: 'application/pdf', data }, ctx())).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+      expect(sent).toHaveLength(1);
+      await expect(new FlowAssistAdapter(bridge({}, { tab: false }).b).uploadNamedAsset({ name: 'x', mime: 'image/png', data }, ctx())).rejects.toMatchObject({ code: 'NO_SESSION' });
+    });
+
+    it('a missing image reported by the page fails the job as REFERENCE_NOT_FOUND (nothing was generated)', async () => {
+      const { b } = bridge({ prepare: { ok: false, code: 'NOT_FOUND', message: 'There is no image named "Herodotus" in this Flow project.' } });
+      await expect(new FlowAssistAdapter(b).submit(withRefs(), ctx())).rejects.toMatchObject({ code: 'REFERENCE_NOT_FOUND', acceptance: 'not_accepted' });
+    });
+
+    it('checkNamedAssets asks the Flow tab; without a tab it reports "not checked"', async () => {
+      const { b, sent } = bridge({ findAssets: { ok: true, data: { found: ['Herodotus'], missing: ['Cleo'] } } });
+      expect(await new FlowAssistAdapter(b).checkNamedAssets(['Herodotus', 'Cleo'], ctx())).toEqual({ missing: ['Cleo'] });
+      expect(sent).toEqual([{ op: 'findAssets', names: ['Herodotus', 'Cleo'] }]);
+      expect(await new FlowAssistAdapter(bridge({}, { tab: false }).b).checkNamedAssets(['Herodotus'], ctx())).toBeUndefined();
+      expect(await new RoutingAdapter(new FlowAssistAdapter(b), new DemoAdapter({ render: async () => new Blob(['png'], { type: 'image/png' }) }, () => 0, () => 0)).checkNamedAssets(['Herodotus'], ctx())).toEqual({ missing: ['Cleo'] });
+    });
   });
 
   it('submit prepares the prompt (normalised) with Flow\'s labels and returns a stateless reference', async () => {
@@ -198,7 +270,7 @@ describe('ChromeFlowBridge download capture', () => {
     const calls: string[] = [];
     vi.stubGlobal('chrome', {
       tabs: {
-        sendMessage: vi.fn(async (_tab: number, m: { req: CsRequest }) => { calls.push(m.req.op); return m.req.op === 'fetchBlob' ? fetchReply : { ok: true, data: { clicked: true } }; }),
+        sendMessage: vi.fn(async (_tab: number, m: { req: CsRequest }) => { calls.push(m.req.op === 'fetchBlob' && m.req.mediaId ? 'fetchBlob+verify' : m.req.op); return m.req.op === 'fetchBlob' ? fetchReply : { ok: true, data: { clicked: true } }; }),
         query: vi.fn(async () => [
           { id: 1, url: 'https://flow.google.com/', active: true },
           { id: 2, url: `https://flow.google.com/project/${P}`, active: false, lastAccessed: 5 },
@@ -223,7 +295,7 @@ describe('ChromeFlowBridge download capture', () => {
     expect(suggest).toHaveBeenCalledOnce();
   });
 
-  it('leaves unrelated downloads alone, and lets Flow\'s download continue if its blob cannot be read', async () => {
+  it('leaves unrelated downloads alone; a Flow download it could not read is cancelled too (no stray copy in Downloads)', async () => {
     const calls = stubChrome({ ok: false, code: 'REFUSED', message: 'revoked' });
     const br = new ChromeFlowBridge();
     expect(br.onDeterminingFilename(item(), vi.fn())).toBe(false);                                       // nothing pending
@@ -233,8 +305,20 @@ describe('ChromeFlowBridge download capture', () => {
     const suggest = vi.fn();
     expect(br.onDeterminingFilename(item(), suggest)).toBe(true);
     await expect(p).rejects.toThrow(/revoked/);
-    expect(calls).toEqual(['fetchBlob']);           // no cancel: the user's Downloads folder still gets the original
+    expect(calls).toEqual(['fetchBlob', 'cancel', 'erase']);   // live 2026-12-03: each failed try had left a copy in Downloads
     expect(suggest).toHaveBeenCalledOnce();
+  });
+
+  it('a file named for the result is taken without the picture check; one named otherwise is checked against the preview', async () => {
+    const calls = stubChrome({ ok: true, data: { base64: JPEG, mime: 'image/jpeg' } });
+    const br = new ChromeFlowBridge();
+    const p1 = br.captureDownload(2, 'feedbeef-0000-4000-8000-000000000001', async () => undefined, new AbortController().signal);
+    expect(br.onDeterminingFilename(item(), vi.fn())).toBe(true);                                       // "Donkeys_feedbeef.jpg"
+    await p1;
+    const p2 = br.captureDownload(2, 'feedbeef-0000-4000-8000-000000000001', async () => undefined, new AbortController().signal);
+    expect(br.onDeterminingFilename(item({ filename: 'image.jpg' }), vi.fn())).toBe(true);              // the only capture waiting
+    await p2;
+    expect(calls.filter(c => c.startsWith('fetchBlob'))).toEqual(['fetchBlob', 'fetchBlob+verify']);
   });
 
   it('times out when Flow starts no download', async () => {

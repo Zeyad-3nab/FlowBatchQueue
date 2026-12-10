@@ -4,7 +4,7 @@
  * Also hosts the batch services that are not reducer events: create, export ZIP, restore, delete, retention.
  */
 import type {
-  BatchId, DownloadTask, DownloadTaskId, HistoryRecord, Json, QueueState, Settings,
+  BatchId, Diagnostic, DownloadTask, DownloadTaskId, HistoryRecord, Json, QueueState, Settings,
 } from '../core/types';
 import type { EngineEvent } from '../core/engine/events';
 import { analyze } from '../core/prompt/validate';
@@ -22,7 +22,8 @@ import type { DownloadManager } from './download-manager';
 import { configFromSettings, normalizeSettings } from './settings';
 import type { CommandArgs, CommandMessage, CommandName, ErrorCode, Health, Reply } from '../shared/protocol';
 import { CMD_MESSAGE } from '../shared/protocol';
-import { FLOW_ASPECTS, isFlowModel } from '../adapters/flow-assist/shared';
+import { FLOW_ASPECTS, FLOW_MAX_REFS, base64ToBlob, isFlowModel } from '../adapters/flow-assist/shared';
+import { flowNamedAssets } from '../adapters/flow-assist/named-assets';
 import { flowScheduling } from './settings';
 
 export interface CommandDeps {
@@ -51,7 +52,7 @@ function defaultStamp(at: number): string {
 
 const MAINTENANCE_EVERY_MS = 60_000;
 /** Status queries: answered fresh every time, never stored as receipts. */
-const UNRECORDED = new Set<CommandName>(['ping', 'flowStatus']);
+const UNRECORDED = new Set<CommandName>(['ping', 'flowStatus', 'flowReferences']);
 
 export class CommandRouter {
   private lastMaintenance = -Infinity;
@@ -118,6 +119,8 @@ export class CommandRouter {
         return h;
       }
       case 'flowStatus': return this.flowStatus();
+      case 'flowReferences': return this.flowReferences((a as CommandArgs['flowReferences']).names);
+      case 'uploadReference': return this.uploadReference(a as CommandArgs['uploadReference']);
     }
   }
 
@@ -131,6 +134,33 @@ export class CommandRouter {
     } catch (e) {
       const message = typeof e === 'object' && e !== null && 'message' in e ? String((e as { message: unknown }).message) : String(e);
       return { ready: false, message };
+    } finally { clearTimeout(t); }
+  }
+
+  /** The panel's reference list: which @names are in the open Flow project. */
+  private async flowReferences(names: unknown): Promise<{ checked: boolean; missing: string[] }> {
+    if (!Array.isArray(names) || names.some(n => typeof n !== 'string')) throw new CmdError('BAD_REQUEST', 'names must be a list of strings.');
+    if (!names.length || !this.d.adapter.checkNamedAssets) return { checked: names.length === 0, missing: [] };
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 60_000);
+    try {
+      const r = await this.d.adapter.checkNamedAssets(names.slice(0, 50) as string[], { signal: ac.signal, idempotencyKey: 'flowReferences', now: () => this.now });
+      return r ? { checked: true, missing: r.missing } : { checked: false, missing: [] };
+    } finally { clearTimeout(t); }
+  }
+
+  /** Upload a reference image into the open Flow project (Flow's own Upload media, in the user's Flow tab). */
+  private async uploadReference(a: CommandArgs['uploadReference']): Promise<unknown> {
+    if (typeof a?.name !== 'string' || typeof a.mime !== 'string' || typeof a.base64 !== 'string') throw new CmdError('BAD_REQUEST', 'name, mime and base64 are required.');
+    if (!this.d.adapter.uploadNamedAsset) throw new CmdError('BAD_REQUEST', 'Uploading reference images needs Google Flow.');
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 180_000);
+    try {
+      return await this.d.adapter.uploadNamedAsset({ name: a.name, mime: a.mime, data: base64ToBlob(a.base64, a.mime), ...(a.replace ? { replace: true } : {}) },
+        { signal: ac.signal, idempotencyKey: 'uploadReference', now: () => this.now });
+    } catch (e) {
+      const message = typeof e === 'object' && e !== null && 'message' in e ? String((e as { message: unknown }).message) : String(e);
+      throw new CmdError('BAD_REQUEST', message);
     } finally { clearTimeout(t); }
   }
 
@@ -166,23 +196,38 @@ export class CommandRouter {
     if (issues.length) throw new CmdError('INVALID_CONFIG', 'The batch settings are invalid.', { fields: issues.map(i => ({ field: i.field, message: i.message })) });
 
     let assets: Awaited<ReturnType<FlowAdapter['listAssets']>> = [];
-    try {
-      const ac = new AbortController();
-      assets = await this.d.adapter.listAssets({ signal: ac.signal, idempotencyKey: 'listAssets', now: () => this.now });
-    } catch { /* no snapshot: references to library assets will be reported as unresolved */ }
+    const ctx = () => ({ signal: new AbortController().signal, idempotencyKey: 'listAssets', now: () => this.now });
+    // Google Flow: an @name that is not a prompt of the batch is the image of that name in the open Flow project.
+    const named = flowRequested ? flowNamedAssets(a.text) : undefined;
+    if (named) assets = named.assets;
+    else {
+      try { assets = await this.d.adapter.listAssets(ctx()); } catch { /* no snapshot: references to library assets will be reported as unresolved */ }
+    }
 
     const limits = caps.referenceLimits;
     const an = analyze(a.text, {
       kind: config.kind, ...(config.video ? { video: config.video } : {}), references: config.references,
-      maxReferencesPerJob: referenceListCap(config, limits), imageGlobalLimits: limits.image, assets,
+      maxReferencesPerJob: flowRequested ? Math.min(FLOW_MAX_REFS, config.maxReferencesPerJob) : referenceListCap(config, limits),
+      imageGlobalLimits: limits.image, assets,
     });
     if (an.hasErrors) {
       throw new CmdError('VALIDATION_FAILED', 'The prompts contain errors.', { diagnostics: an.diagnostics });
     }
+    if (named?.names.length && this.d.adapter.checkNamedAssets) {
+      // Checked in the open Flow tab before anything runs. No tab yet ⇒ not checked; the prompt then reports a missing image.
+      const chk = await this.d.adapter.checkNamedAssets(named.names, ctx()).catch(() => undefined);
+      if (chk?.missing.length) {
+        const diagnostics: Diagnostic[] = chk.missing.map(n => ({
+          severity: 'error', code: 'E_UNRESOLVED_REF',
+          message: `"@${n}": there is no image named "${n}" in the open Flow project. In Flow, upload the picture into this project and rename it "${n}".`,
+        }));
+        throw new CmdError('VALIDATION_FAILED', 'Reference images are missing in Flow.', { diagnostics: [...diagnostics, ...an.diagnostics] });
+      }
+    }
     const orch = this.d.orchestrator;
     const batchId = this.d.ids.next('batch') as BatchId;
     const stamp = (this.d.stamp ?? defaultStamp)(this.now);
-    const folder = batchFolder(config.download.folderRoot, config.kind, `${stamp}-${batchId.slice(-4)}`);
+    const folder = config.download.subfolders ? batchFolder(config.download.folderRoot, config.kind, `${stamp}-${batchId.slice(-4)}`) : '';
     const state = buildQueueState({ batchId, config, folder, prompts: an.prompts, resolved: an.resolved, assets }, orch.ctx());
     await this.d.store.createBatch(state, this.now);
     let status: string = state.batch.status;
@@ -223,7 +268,7 @@ export class CommandRouter {
       if (e instanceof ZipError) throw new CmdError('INVALID_STATE', e.message);
       throw e;
     }
-    const base = st.batch.folder;
+    const base = st.batch.folder || `FlowBatch_${batchId.slice(-8)}`;   // files saved straight into Downloads: the ZIP still needs a name
     const cfg = st.batch.config.download;
     const parts = zip.parts.map((p, i) => {
       const key = this.d.ids.next('blob') as BlobRow['key'];

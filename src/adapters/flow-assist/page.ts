@@ -13,10 +13,11 @@
  */
 import {
   FLOW_ORIGIN, SAME_IMAGE_MAX_DISTANCE, classifyFailure, hashDistance, mediaKey, normalizePrompt, projectOfUrl, bytesToBase64, sniffMime,
-  type BytesReply, type CsReply, type CsRequest, type FocusReply, type PingReply, type PrepareReply, type StatusReply,
+  type BytesReply, type CsReply, type CsRequest, type FocusReply, type IngredientRef, type PingReply, type PrepareReply, type StatusReply,
   type SubmitMode,
 } from './shared';
 import { agentCancel, agentEnqueue, agentGate, agentLabel, agentStatus, agentWaiting, serialized } from './agent';
+import { findAssets, rememberMedia, setIngredients, uploadAsset } from './ingredients';
 import {
   PageError, agentSwitchOn, anyOf, containsResults, isMediaId, mediaElement, mediaIds, missingEssentials, missingMessage, query, queryAll,
   requireEl, resultRows, rowOf,
@@ -62,6 +63,24 @@ export interface PageEnv {
    * Optional: without it the values live in memory for this env only (tests).
    */
   kv?: { get(key: string): unknown; set(key: string, value: unknown): void };
+  /** Give files to a file input (real page: a DataTransfer's FileList). Optional: tests may model it their own way. */
+  setFiles?(input: HTMLInputElement, files: File[]): void;
+  /**
+   * Has the user just interacted with the Flow tab (navigator.userActivation.isActive)? While true, Flow's "Upload media" would
+   * open the system file dialog, so an upload waits a moment. Optional: without it the page is taken as idle.
+   */
+  userActive?(): boolean;
+  /**
+   * Is the Flow tab not visible (document.visibilityState !== 'visible': another tab in front, or the window minimised)?
+   * Flow's picker is not operated then. Optional: without it the tab is taken as visible.
+   */
+  hidden?(): boolean;
+  /**
+   * Is the keyboard focus somewhere else than this page (the extension's side panel, another window)? Live 2026-12-08: Flow's
+   * picker then does not take the pick (the picker stays open, no image is attached; every failure report said focus=false).
+   * Optional: without it the page is taken as focused.
+   */
+  unfocused?(): boolean;
 }
 
 const localKv = new WeakMap<PageEnv, Map<string, unknown>>();
@@ -192,6 +211,43 @@ export async function waitFor(env: PageEnv, cond: () => boolean, ms: number): Pr
 
 function editorText(env: PageEnv): string { return text(findEditor(env.doc)); }
 
+/** The element that scrolls Flow's results list (virtualised: rows out of view are not in the page). */
+export function resultsScroller(doc: Document): HTMLElement | undefined {
+  const own = query<HTMLElement>(doc, 'resultsScroller');
+  if (own && own.scrollHeight > own.clientHeight + 4) return own;
+  let el: Element | null = resultRows(doc)[0] ?? null;
+  while (el && el !== doc.body) {
+    const h = el as HTMLElement;
+    if (h.scrollHeight > h.clientHeight + 4) return h;
+    el = el.parentElement;
+  }
+  return undefined;
+}
+
+/** How long Flow gets to render the rows of a new scroll position (live: ~350 ms was always enough). */
+export const REVEAL_SETTLE_MS = 300;
+
+/**
+ * Scrolls Flow's results list, one pass from the top, until `found()` holds: Flow keeps only the rows near the view in the
+ * page, so a result further down cannot be read or downloaded until it is scrolled to. Only scrolls (nothing is clicked).
+ * With `keep`, the list stays where the row was found (a download needs the row in the page); otherwise it goes back.
+ */
+export async function revealRows(env: PageEnv, found: () => boolean, o: { keep?: boolean } = {}): Promise<boolean> {
+  if (found()) return true;
+  const sc = resultsScroller(env.doc);
+  if (!sc) return false;
+  const start = sc.scrollTop;
+  const step = Math.max(200, Math.floor(sc.clientHeight * 0.6));
+  let hit = false;
+  for (let y = 0; y <= sc.scrollHeight + step && !hit; y += step) {
+    sc.scrollTop = Math.min(y, sc.scrollHeight);
+    await env.sleep(REVEAL_SETTLE_MS);
+    hit = found();
+  }
+  if (!hit || !o.keep) sc.scrollTop = start;
+  return hit;
+}
+
 function scrollResultsToTop(doc: Document): void {
   let el: Element | null = resultRows(doc)[0] ?? null;
   while (el && el !== doc.body) {
@@ -278,7 +334,7 @@ function activeInflight(env: PageEnv, mine: Prepared | undefined): Inflight | un
   return c && env.now() - c.clickedAt < INFLIGHT_MAX_MS ? c : undefined;
 }
 
-export async function prepare(env: PageEnv, req: { prompt: string; modelLabel: string; aspect: string; jobLabel: string; mode?: SubmitMode }): Promise<PrepareReply> {
+export async function prepare(env: PageEnv, req: { prompt: string; modelLabel: string; aspect: string; jobLabel: string; mode?: SubmitMode; refs?: IngredientRef[] }): Promise<PrepareReply> {
   const doc = env.doc;
   const project = projectOfUrl(env.href());
   if (!project) throw new PageError('NO_SESSION', 'Open a Google Flow project (signed in) in this tab.');
@@ -310,6 +366,9 @@ export async function prepare(env: PageEnv, req: { prompt: string; modelLabel: s
     editor = findEditor(doc) ?? editor;           // Flow swaps the prompt box when the mode changes
   }
 
+  // Reference images first (the picker leaves the prompt text alone), then the text.
+  await setIngredients(env, req.refs ?? []);
+  editor = findEditor(doc) ?? editor;
   scrollResultsToTop(doc);
   const before = mediaIds(doc);
   if (text(editor) !== want) { editor.focus(); env.insertText(editor, want); }
@@ -483,6 +542,7 @@ export interface StatusReq { prompt: string; before: string[]; preparedAt: numbe
 export function status(env: PageEnv, req: StatusReq): StatusReply {
   const r = statusOf(env, req);
   if (r.state === 'done' || r.state === 'failed') settle(env, normalizePrompt(req.prompt));
+  if (r.state === 'done') rememberMedia(env, r.mediaIds);        // a later prompt may use this result as its reference
   return r;
 }
 
@@ -546,8 +606,14 @@ function mediaEl(doc: Document, mediaId: string): Element {
   return el;
 }
 
-export function download(env: PageEnv, mediaId: string): { clicked: true } {
-  const el = mediaEl(env.doc, mediaId);
+/** The result's element, scrolled into the page first if Flow's virtualised list does not hold it right now. */
+async function revealMedia(env: PageEnv, mediaId: string): Promise<Element> {
+  if (isMediaId(mediaId)) await revealRows(env, () => mediaElement(env.doc, mediaId) !== undefined, { keep: true });
+  return mediaEl(env.doc, mediaId);
+}
+
+export async function download(env: PageEnv, mediaId: string): Promise<{ clicked: true }> {
+  const el = await revealMedia(env, mediaId);
   const row = rowOf(el);
   if (!row) throw new PageError('UI_CHANGED', missingMessage('row', 'around this result'));
   const btn = requireEl<HTMLButtonElement>(row, 'download', 'for this result');
@@ -592,8 +658,8 @@ function previewSrc(doc: Document, mediaId: string): string | undefined {
 }
 
 /** The preview image Flow already displays (WebP, full pixel size, recompressed). Used when the original cannot be read. */
-export function preview(env: PageEnv, mediaId: string): Promise<BytesReply> {
-  const el = mediaEl(env.doc, mediaId);
+export async function preview(env: PageEnv, mediaId: string): Promise<BytesReply> {
+  const el = await revealMedia(env, mediaId);
   const img = (el.tagName === 'IMG' ? el : el.querySelector('img')) as HTMLImageElement | null;
   const src = img?.getAttribute('src') ?? '';
   if (!src.startsWith(`${FLOW_ORIGIN}/`)) throw new PageError('REFUSED', 'The preview is not served by Flow.');
@@ -689,12 +755,14 @@ export async function handle(env: PageEnv, req: CsRequest): Promise<CsReply> {
       case 'focus': return { ok: true, data: focusPrompt(env) };
       case 'status': return { ok: true, data: status(env, req) };
       case 'clear': return { ok: true, data: clear(env, req.prompt) };
-      case 'download': return { ok: true, data: download(env, req.mediaId) };
+      case 'download': return { ok: true, data: await download(env, req.mediaId) };
       case 'fetchBlob': return { ok: true, data: await fetchBlob(env, req.url, req.mediaId) };
       case 'preview': return { ok: true, data: await preview(env, req.mediaId) };
       case 'agentEnqueue': return { ok: true, data: await serialized(env, () => agentEnqueue(env, req)) };
       case 'agentStatus': return { ok: true, data: await serialized(env, () => agentStatus(env, req)) };
       case 'agentCancel': return { ok: true, data: await serialized(env, () => agentCancel(env, req)) };
+      case 'findAssets': return { ok: true, data: await serialized(env, () => findAssets(env, req.names)) };
+      case 'uploadAsset': return { ok: true, data: await serialized(env, () => uploadAsset(env, req)) };
     }
   } catch (e) {
     if (e instanceof PageError) return { ok: false, code: e.code, message: e.message };

@@ -133,6 +133,47 @@ After sending, a prompt cannot be cancelled in Flow.
 - **Style.** "Before every prompt" / "After every prompt" wrap the same words around each prompt in the batch. They are
   stored in the batch config, so Run again and Restore keep them.
 
+### Reference images (`@name`)
+
+A prompt can carry reference images ("ingredients" in Flow). The extension attaches them with Flow's own **+ (Add
+ingredients)** picker before it writes the prompt; you still press Enter or Generate yourself.
+
+- **An image from your Flow project.** The side panel's **Reference images** card (shown for Flow image batches) lists every
+  `@name` in your prompts with **In Flow** / **Not in Flow**, and an **Upload…** button for each (plus a free name field;
+  left empty, the picture's file name without its extension is the name: `Kanena.jpg` → `@Kanena`, `Ramesses III.png` → `@[Ramesses III]`).
+  Upload sends the picture to the Flow project open in your Flow tab as `<name>.png` (or .jpg, .webp…) through Flow's
+  own **+ → Upload media**; Flow titles uploads by file name, so `@Herodotus` finds `Herodotus.png`. If the project already
+  has an image of that name, nothing is uploaded unless you press **Replace…** (the newest image of a name is used).
+  Uploading by hand in Flow works too (upload it and **Rename** it to the name). The title is matched ignoring case and
+  an image extension. Two words: `@[Old Man]`. Videos do not count. PNG, JPEG, WebP, GIF or HEIC, up to 20 MB.
+  Live 2026-12-02: a file given to Flow's upload input appeared in the project within ~1 s, titled with its file name,
+  and stayed after a reload. The extension's press on "Upload media" never opens the system file dialog: Chrome does not
+  let a script click open it, and the extension waits while you are actively clicking in the Flow tab.
+- **The result of an earlier prompt in the batch.** `#hero` on one prompt and `@hero` in a later one: the later prompt waits
+  for the first, then attaches that exact result (found in the picker by its image URL).
+- **In the prompt text** the tag becomes the plain name: `@Herodotus standing at the bow` is sent as `Herodotus standing at
+  the bow`.
+- **Checked before the batch starts.** Loading a batch looks up every `@name` in the open Flow project and stops with
+  "there is no image named "Herodotus" in the open Flow project…" if one is missing. If no Flow tab is open at that moment,
+  the check happens when the prompt is prepared instead (the job then fails with the same message).
+- **When Flow's picker does not react (Flow Agent batches).** The picker not opening, or no image appearing after the pick,
+  is one failed attempt. The next attempt waits 2 s, then 4 s, 8 s and 16 s; nothing is pressed in between, and images
+  already attached stay attached. After 5 failed attempts the batch's prompts fail with "Flow's page did not react in 5
+  attempts. Open the Flow tab (reload it if needed), keep it in front, then retry this prompt": retry them from the side
+  panel. While the Flow tab is in the background, or the keyboard focus is outside the Flow page (in the side panel or
+  another window; live 2026-12-08 Flow's picker ignored the pick then), nothing is pressed and no attempt is used: the job
+  says what to do ("Click once inside the Flow page…") and the extension brings the tab forward once per batch. A batch is never written or sent without
+  its images.
+- **Checked when attached.** Each attached image is compared with the picked asset (same image URL). If Flow does not attach
+  it, the job reports it instead of sending the prompt without it.
+- **Flow Agent batches.** One Agent message carries one set of images, so prompts are grouped by their references: prompts
+  with `@Herodotus` go in one batch with his image attached and a line telling the Agent to use it for every image; prompts
+  without references go in a batch with no images. If you remove an attached image before sending, it is attached again,
+  and the send is blocked until it is back.
+- **Your own images are never touched.** If you attached an image yourself, the extension does not remove it and does not
+  send a batch with it: the batch waits ("…images attached that the extension did not add…") until you remove it.
+- At most 5 images per prompt (Flow does not document its own limit; the extension keeps it small).
+
 ## Safety properties
 
 | Situation | Behaviour |
@@ -157,7 +198,11 @@ content script on that origin. No `scripting`, `tabs`, `debugger`, `webRequest`,
 
 ## Known limits
 
-- References (`@name`), video and Flow upscales are not supported in this mode yet.
+- Video and Flow upscales are not supported in this mode yet. Reference images must be in the open Flow project (the
+  picker is per project). Uploads go into the project open in the Flow tab at that moment.
+- Reference images were built from the live picker seen on 2026-12-02 but not yet run end to end in a real Flow tab: in
+  particular, whether Flow Agent follows the attached images for every prompt of a batch, and whether Flow keeps or clears
+  the images after a send (both cases are handled).
 - Result detection relies on Flow's current page structure (`.batch-container` rows, `data-media-id`, button labels
   "Start generation", "Settings trigger", "Select model family", "Download"). Every selector lives in one table,
   `FLOW_UI` in `src/adapters/flow-assist/ui.ts`, with fallbacks for markup seen live (Flow's `flow-*` component tags,

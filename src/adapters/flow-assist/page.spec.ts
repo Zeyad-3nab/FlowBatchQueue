@@ -298,12 +298,12 @@ describe('Flow page logic (fake Flow DOM)', () => {
     expect(() => clear(f.env, REQ.prompt)).toThrow(/already submitted/);
   });
 
-  it('download presses the Download button of the result\'s own row', () => {
+  it('download presses the Download button of the result\'s own row', async () => {
     addResultRow('new one', 'feedbeef-0000-4000-8000-000000000009');   // a newer row above: its button must NOT be pressed
-    download(f.env, OLD);
+    await download(f.env, OLD);
     expect(f.downloads).toEqual([OLD]);
-    expect(() => download(f.env, 'deadbeef-0000-0000-0000-000000000000')).toThrow(/not visible/);
-    expect(() => download(f.env, '"]; evil')).toThrow(/Invalid media id/);
+    await expect(download(f.env, 'deadbeef-0000-0000-0000-000000000000')).rejects.toThrow(/not visible/);
+    await expect(download(f.env, '"]; evil')).rejects.toThrow(/Invalid media id/);
   });
 
   it('fetchBlob reads only Flow download blobs and sniffs JPEG', async () => {
@@ -649,12 +649,12 @@ describe('Flow UI changes: detection fallbacks and failure reasons (ui.ts)', () 
     expect(document.querySelector('button[aria-label="Settings trigger"]')!.textContent).toContain('Nano Banana 2.1');
   });
 
-  it('download: the row is found without ".batch-container"; a missing Download button is a named UI_CHANGED', () => {
+  it('download: the row is found without ".batch-container"; a missing Download button is a named UI_CHANGED', async () => {
     const id = 'cccccccc-0000-4000-8000-000000000000';
     const row = addResultRow('renamed row', id);
     row.className = 'something-else';
-    expect(download(f.env, id)).toEqual({ clicked: true });
+    expect(await download(f.env, id)).toEqual({ clicked: true });
     row.querySelector('button[aria-label="Download"]')!.remove();
-    expect(() => download(f.env, id)).toThrow(/^the result's Download button was not found for this result\. Flow's page may have changed/);
+    await expect(download(f.env, id)).rejects.toThrow(/^the result's Download button was not found for this result\. Flow's page may have changed/);
   });
 });

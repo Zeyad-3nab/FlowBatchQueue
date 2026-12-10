@@ -169,3 +169,10 @@ textarea.prompts.is-drag { border-color: var(--accent); background: var(--accent
 .health .link { color: var(--muted); }
 
 @media (prefers-reduced-motion: reduce) { .progress-ok, .progress-bad { transition: none; } }
+
+/* reference images (Google Flow) */
+.ok-text { color: var(--ok); }
+.ref-row { align-items: center; margin-top: 8px; }
+.ref-name { font-weight: 700; font-size: 13px; overflow-wrap: anywhere; }
+.ref-input { flex: 1; min-width: 0; }
+label.btn.is-disabled { opacity: .5; pointer-events: none; }

@@ -68,26 +68,37 @@ export class ChromeFlowBridge implements FlowBridge {
     });
   }
 
+  private async drop(id: number, suggest: (s?: chrome.downloads.DownloadFilenameSuggestion) => void): Promise<void> {
+    await chrome.downloads.cancel(id).catch(() => undefined);
+    suggest();
+    await chrome.downloads.erase({ id }).catch(() => undefined);
+  }
+
   /** Returns true when the download belongs to a pending capture (the answer is then given asynchronously). */
   onDeterminingFilename(item: chrome.downloads.DownloadItem, suggest: (s?: chrome.downloads.DownloadFilenameSuggestion) => void): boolean {
     const url = item.url ?? '';
     if (item.byExtensionId || !url.startsWith(`blob:${FLOW_ORIGIN}/`)) return false;
-    const w = this.waiters.find(x => (item.filename ?? '').includes(x.key)) ?? (this.waiters.length === 1 ? this.waiters[0] : undefined);
+    // Flow names the file after the result ("…_a7d9913b.jpg", the first 8 characters of its media id): a file named for this
+    // result IS it, so the picture check is only for a file whose name does not say (live 2026-12-03: the check rejected
+    // Flow's own original of flat doodle art, and every rejected try left a copy in the Downloads folder).
+    const byName = this.waiters.find(x => (item.filename ?? '').includes(x.key));
+    const w = byName ?? (this.waiters.length === 1 ? this.waiters[0] : undefined);
     if (!w) return false;
+    const verify = byName ? {} : { mediaId: w.mediaId };
     void (async () => {
       try {
-        const r = (await chrome.tabs.sendMessage(w.tabId, { type: FLOW_MESSAGE, req: { op: 'fetchBlob', url, mediaId: w.mediaId } } satisfies FlowEnvelope)) as CsReply<BytesReply> | undefined;
+        const r = (await chrome.tabs.sendMessage(w.tabId, { type: FLOW_MESSAGE, req: { op: 'fetchBlob', url, ...verify } } satisfies FlowEnvelope)) as CsReply<BytesReply> | undefined;
         if (r?.ok) {
           await chrome.downloads.cancel(item.id).catch(() => undefined);
           suggest();
           await chrome.downloads.erase({ id: item.id }).catch(() => undefined);
           w.resolve(r.data);
         } else {
-          suggest();
+          await this.drop(item.id, suggest);           // no copy in Downloads: the extension retries or uses the preview
           w.reject(new Error(r && !r.ok ? r.message : 'The Flow download could not be read.'));
         }
       } catch (e) {
-        suggest();
+        await this.drop(item.id, suggest);
         w.reject(e);
       }
     })();

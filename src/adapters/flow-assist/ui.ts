@@ -17,6 +17,8 @@
 import type { PageErrorCode } from './shared';
 
 export class PageError extends Error {
+  /** What Flow's page looked like when this happened (see uiSnapshot in ingredients.ts); for the failure report only. */
+  diag?: string;
   constructor(readonly code: PageErrorCode, message: string) { super(message); }
 }
 
@@ -46,6 +48,12 @@ export const FLOW_UI = {
   agentMarker: { what: 'Flow Agent\'s controls', selectors: ['button[aria-label="Agent settings"]', 'button[aria-label="Open session history"]'] },
   /** A result row. Live: `div.batch-container`; fallback: the element holding `flow-batch-info` (see resultRows). */
   row: { what: 'Flow\'s result rows', selectors: ['.batch-container'] },
+  /**
+   * The element that scrolls the results list. Flow virtualises it (Angular CDK): only about 10 rows exist in the page at a
+   * time (live 2026-12-03: 10 of 16 rows), so a result further down is found only after scrolling. Fallback: the nearest
+   * scrollable ancestor of a row (see resultsScroller in page.ts).
+   */
+  resultsScroller: { what: 'Flow\'s results list', selectors: ['.cdk-virtual-scrollable'] },
   /** Per-row info block (prompt, model, date, Download). Flow's own component tag. */
   rowInfo: { what: 'a result row\'s info block', selectors: ['flow-batch-info'] },
   /** The prompt shown on a row, most specific first. */
@@ -55,6 +63,25 @@ export const FLOW_UI = {
   download: { what: 'the result\'s Download button', selectors: ['button[aria-label="Download"]'] },
   dialogs: { what: 'a dialog', selectors: ['[role="dialog"]', '[role="alertdialog"]', 'mat-dialog-container'] },
   toasts: { what: 'Flow\'s messages', selectors: ['mat-snack-bar-container', '[role="alert"]'] },
+  // ── reference images ("ingredients"), all seen live on 2026-12-02 in the Flow Agent panel's prompt box ──
+  /** The "+" next to the prompt box; opens the asset picker. */
+  addIngredients: { what: 'Flow\'s "Add ingredients" button', selectors: ['button[aria-label="Add ingredients to the prompt box"]'] },
+  /** The asset picker popover (Flow's own component tag). */
+  assetPicker: { what: 'Flow\'s asset picker', selectors: ['flow-add-menu-popover-content'] },
+  assetSearch: { what: 'the asset picker\'s search box', selectors: ['input[aria-label="Search assets"]', 'flow-add-menu-popover-content input.search-input'] },
+  /** Category tabs (All, Images, Characters, Uploads…): `mat-list-item[role=tab]` with aria-selected. */
+  assetTab: { what: 'the asset picker\'s categories', selectors: ['flow-add-menu-popover-content [role="tab"]'] },
+  /** One asset: `button.asset-item[role=option]` holding `.asset-title`, `.type-subtitle` ("Image") and the thumbnail. */
+  assetItem: { what: 'the asset picker\'s items', selectors: ['flow-add-menu-popover-content [role="option"].asset-item', 'flow-add-menu-popover-content button[role="option"]'] },
+  assetList: { what: 'the asset picker\'s list', selectors: ['flow-add-menu-popover-content [role="listbox"]'] },
+  /** "Upload media" at the foot of the picker. Pressing it makes Flow add `input[type=file]` to the page and open it. */
+  assetUpload: { what: 'the asset picker\'s "Upload media" button', selectors: ['flow-add-menu-popover-content button.sidebar-upload-btn', 'flow-add-menu-popover-content .sidebar-footer button'] },
+  /** Flow's own file input (appended to <body>, accept=".png,.jpg,…,.mov", multiple), seen live 2026-12-02. */
+  fileInput: { what: 'Flow\'s file input', selectors: ['input[type="file"]'] },
+  assetTitle: { what: 'an asset\'s title', selectors: ['.asset-title'] },
+  assetType: { what: 'an asset\'s type', selectors: ['.type-subtitle'] },
+  /** An attached image above the prompt box; clicking it removes it. Its `img.chip-image` src equals the asset's thumbnail src. */
+  ingredientChip: { what: 'an attached image', selectors: ['flow-ingredient-bar button[aria-label="Ingredient"]', 'flow-ingredient-chip button'] },
   /**
    * The older layout's Agent chat. HINT ONLY (its text never proves a result), hence the loose class match; the panel layout
    * is read through the Agent container instead (agent.ts agentPanelText).

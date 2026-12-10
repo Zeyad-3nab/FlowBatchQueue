@@ -9,9 +9,20 @@ async function finished(h: Harness, id: BatchId, max = 900_000): Promise<void> {
 }
 
 describe('AT-DL downloads', () => {
-  it('AT-DL-01: path FlowBatch/Images/batch_…/001.png, task completed, blob URL revoked', async () => {
+  it('default: the file goes straight into Downloads (no folders), task completed, blob URL revoked', async () => {
     const h = await Harness.create();
     const id = await h.start('a red fox');
+    await finished(h, id);
+    const [t] = await h.tasks(id);
+    expect(t?.status).toBe('completed');
+    expect(t?.filename).toBe('001_v1.png');
+    expect(t?.finalPath).toBe('C:/Downloads/001_v1.png');
+    expect(h.blobHost.revoked).toContain(h.downloads.started[0]?.url);
+  });
+
+  it('AT-DL-01: with "a folder per batch": path FlowBatch/Images/batch_…/001.png, task completed, blob URL revoked', async () => {
+    const h = await Harness.create();
+    const id = await h.start('a red fox', { download: { subfolders: true } });
     await finished(h, id);
     const [t] = await h.tasks(id);
     expect(t?.status).toBe('completed');
@@ -71,7 +82,7 @@ describe('AT-DL downloads', () => {
     const { batchId } = await h.ok('createBatch', { text: 'x' });
     const id = batchId as BatchId;
     const folder = (await h.batch(id))!.folder;
-    h.downloads.disk.add(`C:/Downloads/${folder}/001_v1.png`.toLowerCase());
+    h.downloads.disk.add(['C:/Downloads', folder, '001_v1.png'].filter(Boolean).join('/').toLowerCase());
     await h.ok('startBatch', { batchId: id });
     await finished(h, id);
     expect((await h.tasks(id))[0]?.warning).toBe('UNIQUIFIED');

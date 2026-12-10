@@ -69,6 +69,11 @@ export interface SchedulingPolicy {
 
 export interface DownloadConfig {
   enabled: boolean;
+  /**
+   * false: every file goes straight into the Downloads folder. true: into `folderRoot/Images|Videos/batch_<stamp>/`.
+   * Saved settings from before this option get the default (false), as the user asked on 2026-12-03.
+   */
+  subfolders: boolean;
   folderRoot: string;
   namingTemplate: 'seq' | 'seq-slug' | 'name-first';
   maxAttempts: number;

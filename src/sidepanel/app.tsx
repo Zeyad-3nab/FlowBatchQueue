@@ -11,7 +11,10 @@ import {
 } from './api';
 import { analyze, emptyReferenceSelection } from '../core/prompt/validate';
 import { demoCapabilities } from '../adapters/demo/demo-adapter';
-import { AGENT_BATCH_DEFAULT, FLOW_ASPECTS, FLOW_MODELS } from '../adapters/flow-assist/shared';
+import {
+  AGENT_BATCH_DEFAULT, BAD_NAME_CHARS, nameFromFile, refTag, FLOW_ASPECTS, FLOW_MAX_REFS, FLOW_MODELS, UPLOAD_MAX_BYTES, UPLOAD_TYPES, bytesToBase64,
+} from '../adapters/flow-assist/shared';
+import { flowNamedAssets } from '../adapters/flow-assist/named-assets';
 import type { Batch, BatchId, Diagnostic, DownloadTask, HistoryRecord, Job, Settings } from '../core/types';
 import type { CommandArgs, CommandName, ConfigOverrides, Reply } from '../shared/protocol';
 import type { SpeedPreset } from '../core/engine/defaults';
@@ -35,7 +38,8 @@ function useCommand(): { run: <N extends CommandName>(n: N, a: CommandArgs[N]) =
       setBusy(true); setError(undefined);
       const r = await send(n, a);
       setBusy(false);
-      if (!r.ok) setError(r.error.message);
+      // Errors found only by the service worker (e.g. a reference image missing in Flow) carry their reasons as diagnostics.
+      if (!r.ok) setError([r.error.message, ...(r.error.diagnostics ?? []).filter(x => x.severity === 'error').slice(0, 5).map(x => x.message)].join(' '));
       return r;
     },
   };
@@ -244,8 +248,9 @@ function usePromptAnalysis(d: Draft): { prompts: number; errors: Diagnostic[]; w
     const caps = demoCapabilities();
     return analyze(d.text, {
       kind: e.kind, ...(e.kind === 'video' ? { video: { mode: d.videoMode, durationSec: d.duration } } : {}),
-      references: emptyReferenceSelection(), maxReferencesPerJob: e.flow ? 0 : Math.min(100, e.kind === 'video' ? caps.referenceLimits.video.refs : caps.referenceLimits.image.total),
-      imageGlobalLimits: caps.referenceLimits.image, assets: [],
+      references: emptyReferenceSelection(), maxReferencesPerJob: e.flow ? FLOW_MAX_REFS : Math.min(100, e.kind === 'video' ? caps.referenceLimits.video.refs : caps.referenceLimits.image.total),
+      // Google Flow: @name = the image of that name in the Flow project (checked in the Flow tab when the batch is loaded).
+      imageGlobalLimits: caps.referenceLimits.image, assets: e.flow ? flowNamedAssets(d.text).assets : [],
     });
   }, [d.text, e.kind, e.flow, d.videoMode, d.duration]);
   return {
@@ -280,6 +285,89 @@ function PromptsCard({ d, set, locked, onLoad, loading, error }: {
       <Diagnostics list={[...errors, ...warnings]} />
       <details class="help small"><summary>{t('compose.syntaxHelp')}</summary><p>{t('compose.syntax')}</p></details>
       <ErrorLine msg={error} />
+    </Card>
+  );
+}
+
+// ───────────── reference images (Google Flow) ─────────────
+
+const REF_ACCEPT = Object.keys(UPLOAD_TYPES).join(',');
+
+/**
+ * The @names the prompts use that are not prompts of the batch, each with whether the open Flow project has an image of that
+ * name, and an Upload button that puts a picture into the project under that name (Flow's own Upload media, in the Flow tab).
+ */
+/** The busy marker of the free-name upload row (its name may come from the file only once it is picked). */
+const FREE_ROW = '\u0000free';
+
+function ReferencesCard({ text, locked }: { text: string; locked: boolean }) {
+  const names = useMemo(() => flowNamedAssets(text).names, [text]);
+  const key = names.join('\u0001');
+  const [status, setStatus] = useState<{ checked: boolean; missing: string[] }>();
+  const [checking, setChecking] = useState(false);
+  const [busy, setBusy] = useState<string>();
+  const [msg, setMsg] = useState<{ ok: boolean; text: string }>();
+  const [newName, setNewName] = useState('');
+
+  const check = async (): Promise<void> => {
+    if (!names.length) { setStatus(undefined); return; }
+    setChecking(true);
+    const r = await send('flowReferences', { names });
+    setChecking(false);
+    setStatus(r.ok ? (r.data as { checked: boolean; missing: string[] }) : { checked: false, missing: [] });
+  };
+  useEffect(() => { const h = setTimeout(() => void check(), 800); return () => clearTimeout(h); }, [key]);
+
+  const upload = async (name: string, f: File | undefined, replace: boolean, free: boolean): Promise<void> => {
+    if (!f) return;
+    setMsg(undefined);
+    // No name typed: the picture's own file name is its name ("Kanena.jpg" → @Kanena).
+    const n = name.trim() || nameFromFile(f.name);
+    if (!n || BAD_NAME_CHARS.test(n)) { setMsg({ ok: false, text: t('refs.badName') }); return; }
+    if (!UPLOAD_TYPES[f.type]) { setMsg({ ok: false, text: t('refs.badType') }); return; }
+    if (f.size > UPLOAD_MAX_BYTES) { setMsg({ ok: false, text: t('refs.tooBig', { mb: UPLOAD_MAX_BYTES / 1024 / 1024 }) }); return; }
+    setBusy(free ? FREE_ROW : n);
+    const r = await send('uploadReference', { name: n, mime: f.type, base64: bytesToBase64(await f.arrayBuffer()), ...(replace ? { replace: true } : {}) });
+    setBusy(undefined);
+    if (!r.ok) { setMsg({ ok: false, text: r.error.message }); return; }
+    const d = r.data as { status: 'uploaded' | 'exists'; title: string };
+    setMsg({ ok: true, text: d.status === 'exists' ? t('refs.exists', { tag: refTag(n), title: d.title }) : t('refs.uploaded', { tag: refTag(n), title: d.title }) });
+    if (free) setNewName('');
+    void check();
+  };
+  const fileButton = (name: string, label: string, replace: boolean, disabled = false, free = false) => (
+    <label class={`btn btn-small btn-ghost ${disabled || busy ? 'is-disabled' : ''}`}>
+      <Icon name="upload" size={14} />{busy === (free ? FREE_ROW : name.trim()) ? t('refs.uploading') : label}
+      <input type="file" accept={REF_ACCEPT} hidden disabled={disabled || !!busy}
+        onChange={ev => { const el = ev.currentTarget as HTMLInputElement; const f = el.files?.[0]; el.value = ''; void upload(name, f, replace, free); }} />
+    </label>
+  );
+  const stateOf = (n: string): [string, string] => {
+    if (checking && !status) return ['idle', t('refs.checking')];
+    if (!status?.checked) return ['idle', t('refs.unchecked')];
+    return status.missing.includes(n) ? ['bad', t('refs.missing')] : ['ok', t('refs.inFlow')];
+  };
+
+  return (
+    <Card title={t('card.references')} aside={names.length > 0 && <button type="button" class="btn btn-small btn-ghost" disabled={checking || !!busy} onClick={() => void check()}>{t('refs.recheck')}</button>}>
+      <p class="hint">{t('refs.hint')}</p>
+      {names.length === 0 && <p class="small muted">{t('refs.none')}</p>}
+      {names.map(n => {
+        const [tone, label] = stateOf(n);
+        const inFlow = !!status?.checked && !status.missing.includes(n);
+        return (
+          <div class="row between gap ref-row">
+            <span class="ref-name">@{n}</span>
+            <span class="row gap"><Chip tone={tone}>{label}</Chip>{fileButton(n, inFlow ? t('refs.replace') : t('refs.upload'), inFlow, locked)}</span>
+          </div>
+        );
+      })}
+      <div class="row gap ref-row">
+        <input type="text" class="ref-input" value={newName} placeholder={t('refs.newName')} aria-label={t('refs.newName')} disabled={!!busy}
+          onInput={ev => setNewName((ev.currentTarget as HTMLInputElement).value)} />
+        {fileButton(newName, t('refs.upload'), false, BAD_NAME_CHARS.test(newName), true)}
+      </div>
+      {msg && <p class={`small ${msg.ok ? 'ok-text' : 'err-text'}`} role="status">{msg.text}</p>}
     </Card>
   );
 }
@@ -450,9 +538,12 @@ function SettingsPanel({ settings, onSaved }: { settings: Settings | undefined; 
   return (
     <div class="stack">
       <h3>{t('settings.downloads')}</h3>
-      <label class="field"><span class="field-label">{t('settings.folder')}</span>
+      <Chips label={t('settings.saveTo')} value={d.download.subfolders ? 'folder' : 'downloads'}
+        options={[['downloads', t('settings.saveTo.downloads')], ['folder', t('settings.saveTo.folder')]]}
+        onChange={v => setS({ ...s, defaults: { ...d, download: { ...d.download, subfolders: v === 'folder' } } })} />
+      {d.download.subfolders && <label class="field"><span class="field-label">{t('settings.folder')}</span>
         <input value={d.download.folderRoot} onInput={e => setS({ ...s, defaults: { ...d, download: { ...d.download, folderRoot: (e.currentTarget as HTMLInputElement).value } } })} />
-      </label>
+      </label>}
       <Chips label={t('compose.naming')} value={d.download.namingTemplate} options={(['seq', 'seq-slug', 'name-first'] as const).map(n => [n, t(`compose.naming.${n}`)])}
         onChange={v => setS({ ...s, defaults: { ...d, download: { ...d.download, namingTemplate: v } } })} />
       <Chips label={t('settings.demoSpeed')} value={d.speed === 'custom' ? 'balanced' : d.speed} options={(['slow', 'balanced', 'fast'] as const).map(x => [x, t(`compose.speed.${x}`)])}
@@ -628,6 +719,8 @@ export function App() {
         </Card>
 
         <PromptsCard d={d} set={set} locked={running} loading={cmd.busy} error={cmd.error} onLoad={() => void create(false)} />
+
+        {e.flow && e.kind === 'image' && <ReferencesCard text={d.text} locked={running} />}
 
         <QueueCard b={current} others={active.length > 1 ? active : []} onSelect={select} onClear={() => select('none')} onPreview={setPreview} tick={tick} />
       </main>

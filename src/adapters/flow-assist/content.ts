@@ -31,23 +31,36 @@ const env: PageEnv = {
     return { buf: await blob.arrayBuffer(), type: blob.type };
   },
   imageHash,
+  userActive: () => (navigator as Navigator & { userActivation?: { isActive: boolean } }).userActivation?.isActive ?? false,
+  hidden: () => document.visibilityState !== 'visible',
+  // window.focus() is a request the browser may ignore; what counts is what the document says afterwards.
+  unfocused: () => { if (document.hasFocus()) return false; try { window.focus(); } catch { /* not allowed */ } return !document.hasFocus(); },
   kv: {
     get: key => { try { const v = sessionStorage.getItem(`fbq.${key}`); return v ? JSON.parse(v) : undefined; } catch { return undefined; } },
     set: (key, value) => { try { if (value === undefined) sessionStorage.removeItem(`fbq.${key}`); else sessionStorage.setItem(`fbq.${key}`, JSON.stringify(value)); } catch { /* storage blocked or full */ } },
   },
 };
 
-/** dHash: 9×8 grayscale thumbnail, one bit per "left pixel brighter than right". Robust to JPEG/WebP recompression and scaling. */
+/**
+ * dHash: 9×8 grayscale cells, one bit per "left cell brighter than right". Each cell is the AVERAGE of an 8×8 block of a
+ * high-quality 72×64 resize: drawing a 1024 px image straight to 9×8 samples single pixels, and on flat doodle art (thin
+ * black lines on plain fills) the 1024 px original and the 512 px preview then differed by 14–21 bits (live 2026-12-03).
+ */
 async function imageHash(buf: ArrayBuffer, type: string): Promise<string | undefined> {
   try {
-    const bmp = await createImageBitmap(new Blob([buf], { type: type || 'image/jpeg' }));
-    const c = new OffscreenCanvas(9, 8);
+    const W = 72, H = 64, B = 8;
+    const bmp = await createImageBitmap(new Blob([buf], { type: type || 'image/jpeg' }), { resizeWidth: W, resizeHeight: H, resizeQuality: 'high' });
+    const c = new OffscreenCanvas(W, H);
     const g = c.getContext('2d', { willReadFrequently: true });
     if (!g) return undefined;
-    g.drawImage(bmp, 0, 0, 9, 8);
+    g.drawImage(bmp, 0, 0);
     bmp.close();
-    const d = g.getImageData(0, 0, 9, 8).data;
-    const lum = (x: number, y: number): number => { const i = (y * 9 + x) * 4; return 0.299 * (d[i] ?? 0) + 0.587 * (d[i + 1] ?? 0) + 0.114 * (d[i + 2] ?? 0); };
+    const d = g.getImageData(0, 0, W, H).data;
+    const lum = (cx: number, cy: number): number => {
+      let s = 0;
+      for (let y = cy * B; y < cy * B + B; y++) for (let x = cx * B; x < cx * B + B; x++) { const i = (y * W + x) * 4; s += 0.299 * (d[i] ?? 0) + 0.587 * (d[i + 1] ?? 0) + 0.114 * (d[i + 2] ?? 0); }
+      return s / (B * B);
+    };
     let hex = '';
     for (let y = 0; y < 8; y++) {
       let byte = 0;

@@ -17,6 +17,7 @@ import { agentWaiting } from '../../adapters/flow-assist/agent';
 import { agentRowHtml } from '../../adapters/flow-assist/fixtures/agent-validation-20';
 import type { BytesReply, CsReply, CsRequest } from '../../adapters/flow-assist/shared';
 import { JPEG_B64, WEBP_B64 } from './flow-tab';
+import { FakeFlowPicker, PICKER_BOX_HTML } from './flow-picker';
 
 const PROJECT = '0b1c2d3e-0000-4000-8000-0000000000a9';
 const NORMAL_LABEL = 'What do you want to create?';
@@ -45,8 +46,15 @@ export class FakeFlowAgentPage implements FlowBridge {
   doneText = (n: number): string => `I will generate ${n} separate images. All ${n} images have been generated and are ready for you.`;
 
   /** Observations */
-  sends: { at: number; prompts: string[] }[] = [];
+  /** `refs`: image URLs attached to the message when it was sent (Flow then clears them, like the text). */
+  sends: { at: number; prompts: string[]; text: string; refs: string[] }[] = [];
+  /** Flow's "Add ingredients" picker and the attached-image chips. Results appear in it as assets. */
+  readonly picker: FakeFlowPicker;
   focusTabCalls = 0;
+  /** The tab is not visible (another tab in front / window minimised). */
+  hidden = false;
+  /** The keyboard focus is not in the page (side panel, another window). */
+  unfocused = false;
   downloads: string[] = [];
   rowsAdded = 0;
 
@@ -58,6 +66,9 @@ export class FakeFlowAgentPage implements FlowBridge {
   private seq = 0;
   private finishAt: number | undefined;
   private lastCount = 0;
+  /** With virtualise(): every result row, newest first (only a window of them is in the page). */
+  private allRows: Element[] | undefined;
+  private renderVirtual: (() => void) | undefined;
   private finalText: string | undefined;
 
   /**
@@ -76,7 +87,7 @@ export class FakeFlowAgentPage implements FlowBridge {
     const box = (extra: string) => `
       <flow-prompt-box>
         <div role="textbox" contenteditable="true" aria-label="${NORMAL_LABEL}" class="ProseMirror"></div>
-        <button aria-label="Settings trigger"></button>${extra}
+        ${PICKER_BOX_HTML}<button aria-label="Settings trigger"></button>${extra}
         <button aria-label="Start generation" disabled>arrow_forward</button>
       </flow-prompt-box>`;
     const chat = '<div class="agent-chat-panel"><div class="history"></div><div class="status"></div></div>';
@@ -86,6 +97,9 @@ export class FakeFlowAgentPage implements FlowBridge {
            <button aria-label="Close">right_panel_close</button></div>${chat}${box('')}</div>`
       : `${results}${chat}${box(layout === 'switch' ? '<button aria-label="Flow Agent" aria-pressed="false">spark</button>' : '')}`;
     this.markLoaded();
+    this.picker = new FakeFlowPicker(document, () => [...document.querySelectorAll('.batch-container img[data-media-id]')]
+      .map(i => ({ title: (i.closest('.batch-container')?.querySelector('flow-expandable-prompt')?.textContent ?? 'image').trim().slice(0, 30), src: i.getAttribute('src') ?? '' })));
+    this.picker.install();
     document.querySelector<HTMLButtonElement>('button[aria-label="Flow Agent"]')
       ?.addEventListener('click', () => this.setAgentMode(!document.querySelector('flow-prompt-box button[aria-label="Agent settings"]')));
     document.addEventListener('click', e => {
@@ -103,6 +117,9 @@ export class FakeFlowAgentPage implements FlowBridge {
       memory: { get: () => this.memory, set: p => { this.memory = p; } },
       fetchBytes: async url => ({ buf: Uint8Array.from(atob(url.startsWith('blob:') ? JPEG_B64 : WEBP_B64), c => c.charCodeAt(0)).buffer, type: '' }),
       kv: { get: k => structuredClone(this.kv.get(k)), set: (k, v) => { if (v === undefined) this.kv.delete(k); else this.kv.set(k, structuredClone(v)); } },
+      setFiles: (input, files) => { (input as HTMLInputElement & { fbqFiles?: File[] }).fbqFiles = files; },
+      hidden: () => this.hidden,
+      unfocused: () => this.unfocused,
     };
   }
 
@@ -117,6 +134,30 @@ export class FakeFlowAgentPage implements FlowBridge {
     document.querySelector('.agent-chat-panel .history')!.append(p);
     this.setPanel('');
   }
+
+  /**
+   * Flow's results list is virtualised (Angular CDK, live 2026-12-03): only `size` rows near the scroll position are in the
+   * page. Rows are ROW px high; setting the list's scrollTop renders the rows at that position.
+   */
+  virtualise(size: number): void {
+    const ROW = 100;
+    const sc = document.querySelector<HTMLElement>('.cdk-virtual-scrollable')!;
+    const inner = sc.querySelector<HTMLElement>('.scroller')!;
+    this.allRows = [...inner.querySelectorAll(':scope > .batch-container')];
+    let top = 0;
+    this.renderVirtual = () => {
+      const all = this.allRows!;
+      const first = Math.min(Math.floor(top / ROW), Math.max(0, all.length - size));
+      inner.replaceChildren(...all.slice(first, first + size));
+      this.markLoaded();
+    };
+    Object.defineProperty(sc, 'scrollTop', { get: () => top, set: (v: number) => { top = Math.max(0, v); this.renderVirtual!(); }, configurable: true });
+    Object.defineProperty(sc, 'clientHeight', { get: () => size * ROW, configurable: true });
+    Object.defineProperty(sc, 'scrollHeight', { get: () => this.allRows!.length * ROW, configurable: true });
+    this.renderVirtual();
+  }
+  /** How far the results list is scrolled (virtualise() only). */
+  get scrollTop(): number { return document.querySelector<HTMLElement>('.cdk-virtual-scrollable')!.scrollTop; }
 
   /** The page was reloaded: the box is empty again; per-tab memory (sessionStorage) survives. */
   reload(): void { this.editor.textContent = ''; this.paint(); }
@@ -162,7 +203,8 @@ export class FakeFlowAgentPage implements FlowBridge {
       tmp.innerHTML = p.failText
         ? `<div class="batch-container"><flow-batch-info><flow-expandable-prompt><div><div><span>${p.prompt}</span></div></div></flow-expandable-prompt><div>${p.failText}</div></flow-batch-info></div>`
         : agentRowHtml(p.id, p.prompt);
-      scroller.prepend(tmp.firstElementChild!);
+      if (this.allRows) { this.allRows.unshift(tmp.firstElementChild!); this.renderVirtual!(); }
+      else scroller.prepend(tmp.firstElementChild!);
       this.rowsAdded++;
     }
     this.markLoaded();
@@ -181,8 +223,9 @@ export class FakeFlowAgentPage implements FlowBridge {
     const text = this.editor.textContent ?? '';
     const prompts = text.split('\n').map(l => /^(\d+)\. (.*)$/.exec(l)?.[2]).filter((x): x is string => !!x);
     const send = this.sends.length;
-    this.sends.push({ at: t, prompts });
+    this.sends.push({ at: t, prompts, text, refs: this.picker.chips });
     this.editor.textContent = '';
+    this.picker.clearChips();
     this.paint();
     this.setPanel(`progress_activity Generating ${prompts.length} images…`);
     const n = prompts.length;

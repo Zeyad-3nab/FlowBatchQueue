@@ -38,6 +38,15 @@ export class RoutingAdapter implements FlowAdapter {
     return a.needsSessionFor ? a.needsSessionFor(model) : a.capabilities().needsSession;
   }
 
+  checkNamedAssets(names: string[], ctx: CallContext): Promise<{ missing: string[] } | undefined> {
+    return this.flow.checkNamedAssets ? this.flow.checkNamedAssets(names, ctx) : Promise.resolve(undefined);
+  }
+
+  uploadNamedAsset(file: { name: string; mime: string; data: Blob; replace?: boolean }, ctx: CallContext): Promise<{ status: 'uploaded' | 'exists'; title: string; project: string }> {
+    if (!this.flow.uploadNamedAsset) return Promise.reject({ code: 'INVALID_REQUEST', message: 'Uploading reference images needs Google Flow.' });
+    return this.flow.uploadNamedAsset(file, ctx);
+  }
+
   private byRef(ref: string): FlowAdapter { return ref.startsWith(REF_PREFIX) ? this.flow : this.demo; }
 
   poll(remoteRef: string, ctx: CallContext): Promise<PollOutcome> { return this.byRef(remoteRef).poll(remoteRef, ctx); }
